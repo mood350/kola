@@ -80,10 +80,10 @@ public class AdminAccountSeeder implements ApplicationRunner {
                 .build()));
 
         log.warn("""
-                Seeded {} back-office accounts with the shared development password "{}".
+                Seeded {} back-office accounts with the password set in app.admin.seed.password.
                 Sign in at POST /api/v1/admin/auth/login — for example {}.
                 Set app.admin.seed.enabled=false and change these passwords before production.""",
-                ACCOUNTS.size(), properties.getPassword(), ACCOUNTS.get(0).email());
+                ACCOUNTS.size(), ACCOUNTS.get(0).email());
     }
 
     /**

@@ -1,5 +1,6 @@
 package com.kola.backend.modules.user.service;
 
+import com.kola.backend.common.enums.UserStatus;
 import com.kola.backend.exception.ResourceNotFoundException;
 import com.kola.backend.modules.user.dto.UpdateProfileRequest;
 import com.kola.backend.modules.user.dto.UserResponse;
@@ -36,6 +37,12 @@ public class UserService {
     public User getById(UUID id) {
         return userRepository.findById(id)
                 .orElseThrow(() -> new ResourceNotFoundException("User not found: " + id));
+    }
+
+    /** Whether a token for this user may still be honoured: a suspended or closed account is cut off at once. */
+    @Transactional(readOnly = true)
+    public boolean isActive(UUID id) {
+        return userRepository.findById(id).map(u -> u.getStatus() == UserStatus.ACTIVE).orElse(false);
     }
 
     @Transactional(readOnly = true)

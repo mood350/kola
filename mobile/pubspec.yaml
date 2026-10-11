@@ -63,6 +63,7 @@ dependencies:
 
   # --- Transitions de page Material (système d'animation) ---
   animations: ^2.0.11
+  url_launcher: ^6.3.3
 
 dev_dependencies:
   flutter_test:

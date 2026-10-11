@@ -1,5 +1,6 @@
 package com.kola.backend.modules.dispute.service;
 
+import com.kola.backend.common.enums.TransactionStatus;
 import com.kola.backend.common.enums.TransactionType;
 import com.kola.backend.common.util.BackOfficeFormat;
 import com.kola.backend.common.util.PhoneNumbers;
@@ -21,8 +22,6 @@ import com.kola.backend.modules.transaction.entity.Transaction;
 import com.kola.backend.modules.transaction.service.TransactionService;
 import com.kola.backend.modules.user.entity.User;
 import com.kola.backend.modules.user.service.UserService;
-import com.kola.backend.modules.wallet.entity.Wallet;
-import com.kola.backend.modules.wallet.service.WalletService;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Service;
@@ -53,7 +52,6 @@ public class DisputeService {
     private final DisputeRepository disputeRepository;
     private final DisputeValidationRepository validationRepository;
     private final TransactionService transactionService;
-    private final WalletService walletService;
     private final UserService userService;
     private final AuditService auditService;
     private final DisputeProperties properties;
@@ -64,6 +62,15 @@ public class DisputeService {
     @Transactional
     public DisputeResponse open(UUID reporterId, OpenDisputeRequest request) {
         Transaction transaction = transactionService.getForUser(reporterId, request.transactionReference());
+
+        // Only the payer contests: a recipient "disputing" would get the payer's money sent to them.
+        if (!reporterId.equals(transaction.getSenderId())) {
+            throw new BadRequestException("Seul l'émetteur d'une transaction peut la contester");
+        }
+        if (transaction.getStatus() != TransactionStatus.COMPLETED
+                || transaction.getType() == TransactionType.CHARGEBACK) {
+            throw new BadRequestException("Seule une transaction terminée peut être contestée");
+        }
 
         if (disputeRepository.existsByTransactionReference(transaction.getReference())) {
             throw new ConflictException("Cette transaction fait déjà l'objet d'un litige");
@@ -147,7 +154,10 @@ public class DisputeService {
      */
     @Transactional
     public DisputeDetailResponse validate(CurrentAdmin admin, String reference) {
-        Dispute dispute = getByReference(reference);
+        // Locked so two admins signing at once cannot both see "one short" and both skip the payout,
+        // or both reach the quota and pay twice.
+        Dispute dispute = disputeRepository.findByTransactionReferenceForUpdate(reference)
+                .orElseThrow(() -> new ResourceNotFoundException("Litige introuvable : " + reference));
 
         if (dispute.getStatus() != DisputeStatus.CHARGEBACK_PENDING) {
             throw new ConflictException(
@@ -193,19 +203,9 @@ public class DisputeService {
     private void executeChargeback(Dispute dispute, CurrentAdmin admin) {
         Transaction transaction = transactionService.getById(dispute.getTransactionId());
 
-        BigDecimal recovered = BigDecimal.ZERO;
-        if (transaction.getDestinationWalletId() != null) {
-            Wallet beneficiary = walletService.getById(transaction.getDestinationWalletId());
-            recovered = beneficiary.getAvailableBalance().min(dispute.getAmount());
-            if (recovered.signum() > 0) {
-                walletService.debit(beneficiary.getId(), recovered);
-            }
-        }
-        if (transaction.getSourceWalletId() != null) {
-            walletService.credit(transaction.getSourceWalletId(), dispute.getAmount());
-        }
-
-        BigDecimal shortfall = dispute.getAmount().subtract(recovered).max(BigDecimal.ZERO);
+        BigDecimal shortfall = transactionService
+                .reverse(transaction, "Chargeback " + dispute.getTransactionReference())
+                .shortfall();
         dispute.setShortfallAmount(shortfall);
         dispute.setStatus(DisputeStatus.RESOLVED);
 
@@ -222,10 +222,6 @@ public class DisputeService {
                 + " non récupérés auprès du bénéficiaire"
                 : ""));
         disputeRepository.save(dispute);
-
-        transactionService.recordVaultMovement(TransactionType.CHARGEBACK, dispute.getReportedBy(),
-                transaction.getSourceWalletId(), dispute.getCurrency(), dispute.getAmount(),
-                "Chargeback " + dispute.getTransactionReference());
 
         auditService.record(admin, MODULE,
                 "Chargeback exécuté sur " + dispute.getTransactionReference()

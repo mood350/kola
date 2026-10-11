@@ -15,6 +15,8 @@ import '../core/widgets/transaction_tile.dart';
 import '../providers/kola_data_provider.dart';
 import '../routes/kola_route.dart';
 import '../services/wallet_service.dart';
+import '../core/utils/idempotency_key.dart';
+import 'package:url_launcher/url_launcher.dart';
 
 class _QuickAction {
   const _QuickAction(this.icon, this.title, this.route);
@@ -439,8 +441,6 @@ class _QrDialog extends StatelessWidget {
   }
 }
 
-const _providers = ['Mixx by Yas', 'Moov Money', 'Carte bancaire'];
-
 class _RechargeSheet extends StatefulWidget {
   const _RechargeSheet({required this.data});
 
@@ -452,30 +452,18 @@ class _RechargeSheet extends StatefulWidget {
 
 class _RechargeSheetState extends State<_RechargeSheet> {
   final _wallets = WalletService();
-  final _phone = TextEditingController();
   final _amount = TextEditingController();
-  String _provider = _providers.first;
+  final _idempotency = IdempotencyKeyHolder();
   bool _sending = false;
 
   @override
-  void initState() {
-    super.initState();
-    _phone.text = widget.data.user?.localPhone ?? '';
-  }
-
-  @override
   void dispose() {
-    _phone.dispose();
     _amount.dispose();
     super.dispose();
   }
 
   Future<void> _confirm() async {
     final value = double.tryParse(_amount.text.replaceAll(RegExp(r'\D'), ''));
-    if (_phone.text.length < 8) {
-      _alert('Numéro invalide', 'Saisissez un numéro Mobile Money valide.');
-      return;
-    }
     if (value == null || value < 500) {
       _alert('Montant invalide', 'Le montant minimum est de 500 FCFA.');
       return;
@@ -493,19 +481,25 @@ class _RechargeSheetState extends State<_RechargeSheet> {
       title: 'Confirmer la recharge',
       amount: '${money(value)} FCFA',
       details: [
-        ('Numéro Mobile Money', _phone.text),
+        ('Paiement', 'Mobile Money ou carte, via GeniusPay'),
         ('Vers', 'Compte courant'),
       ],
-      confirmLabel: 'Recharger',
+      confirmLabel: 'Continuer',
     );
     if (!confirmed || !mounted) return;
 
     setState(() => _sending = true);
-    final result = await _wallets.deposit(value);
+    // Même montant = même intention : un second appui rend le même lien,
+    // pas un second paiement.
+    final result = await _wallets.deposit(
+      value,
+      idempotencyKey: _idempotency.forIntent('deposit:$value'),
+    );
     if (!mounted) return;
     setState(() => _sending = false);
 
-    if (!result.success) {
+    final checkoutUrl = result.data?.checkoutUrl;
+    if (!result.success || checkoutUrl == null) {
       widget.data.notifyFailure(
         result.error?.message ?? 'Erreur serveur.',
         'CASH_IN',
@@ -514,12 +508,38 @@ class _RechargeSheetState extends State<_RechargeSheet> {
       return;
     }
 
-    await widget.data.refresh();
+    // Navigateur externe d'abord ; sans navigateur utilisable (émulateur,
+    // appareil restreint), la WebView intégrée suffit pour payer.
+    var opened = false;
+    for (final mode in [
+      LaunchMode.externalApplication,
+      LaunchMode.inAppWebView,
+    ]) {
+      try {
+        opened = await launchUrl(Uri.parse(checkoutUrl), mode: mode);
+      } catch (e) {
+        // MissingPluginException ici = appli pas recompilée depuis l'ajout
+        // de url_launcher (un hot restart ne suffit pas).
+        debugPrint('Ouverture du paiement en $mode impossible : $e');
+      }
+      if (opened) break;
+    }
     if (!mounted) return;
+    if (!opened) {
+      _alert(
+        'Page de paiement indisponible',
+        'Impossible d’ouvrir le navigateur. Réessayez dans un instant.',
+      );
+      return;
+    }
+    _idempotency.reset();
     Navigator.of(context).pop();
+    // Rien n'est crédité à ce stade : le dire, sinon le client croit son
+    // compte rechargé alors que le paiement reste à faire.
     _alert(
-      'Recharge réussie',
-      '${money(value)} FCFA ont été ajoutés à votre portefeuille.',
+      'Terminez le paiement',
+      'Validez le paiement de ${money(value)} FCFA sur la page GeniusPay. '
+          'Votre compte sera crédité dès la confirmation de l’opérateur.',
     );
   }
 
@@ -563,92 +583,6 @@ class _RechargeSheetState extends State<_RechargeSheet> {
               const SheetHeader(
                 title: 'Recharger mon compte',
                 subtitle: 'Recharge Mobile Money sans frais',
-              ),
-              const FieldLabel('Moyen de paiement'),
-              for (final name in _providers)
-                Padding(
-                  padding: const EdgeInsets.only(bottom: 7),
-                  child: GestureDetector(
-                    onTap: () => setState(() => _provider = name),
-                    child: Container(
-                      height: 43,
-                      padding: const EdgeInsets.symmetric(horizontal: 12),
-                      decoration: BoxDecoration(
-                        color: _provider == name
-                            ? AppColors.primary
-                            : AppColors.pale,
-                        borderRadius: BorderRadius.circular(11),
-                      ),
-                      child: Row(
-                        children: [
-                          Icon(
-                            _provider == name
-                                ? KolaIcons.radioButtonOn
-                                : KolaIcons.radioButtonOff,
-                            size: 18,
-                            color: _provider == name
-                                ? AppColors.white
-                                : AppColors.primary,
-                          ),
-                          const SizedBox(width: 8),
-                          Text(
-                            name,
-                            style: AppTypography.smallBold.copyWith(
-                              color: _provider == name
-                                  ? AppColors.white
-                                  : AppColors.primary,
-                            ),
-                          ),
-                        ],
-                      ),
-                    ),
-                  ),
-                ),
-              const FieldLabel('Numéro du compte à recharger'),
-              Container(
-                height: AppDimens.inputHeight,
-                padding: const EdgeInsets.symmetric(horizontal: 12),
-                decoration: BoxDecoration(
-                  borderRadius: BorderRadius.circular(11),
-                  border: Border.all(color: AppColors.border),
-                ),
-                child: Row(
-                  children: [
-                    const Text('🇹🇬', style: TextStyle(fontSize: 20)),
-                    const SizedBox(width: 8),
-                    Text(
-                      '+228',
-                      style: AppTypography.badge.copyWith(
-                        fontSize: 12,
-                        fontWeight: FontWeight.w800,
-                        color: AppColors.ink,
-                      ),
-                    ),
-                    const SizedBox(width: 8),
-                    Container(width: 1, height: 22, color: AppColors.border),
-                    const SizedBox(width: 8),
-                    Expanded(
-                      child: TextField(
-                        controller: _phone,
-                        keyboardType: TextInputType.phone,
-                        maxLength: 8,
-                        inputFormatters: [
-                          FilteringTextInputFormatter.digitsOnly,
-                        ],
-                        decoration: const InputDecoration(
-                          hintText: '71 60 80 97',
-                          counterText: '',
-                          border: InputBorder.none,
-                          enabledBorder: InputBorder.none,
-                          focusedBorder: InputBorder.none,
-                          filled: false,
-                          isDense: true,
-                          contentPadding: EdgeInsets.zero,
-                        ),
-                      ),
-                    ),
-                  ],
-                ),
               ),
               const FieldLabel('Montant à ajouter'),
               Container(
@@ -744,7 +678,7 @@ class _RechargeSheetState extends State<_RechargeSheet> {
                           ),
                           const SizedBox(height: 3),
                           Text(
-                            'Vous validerez ensuite l’opération chez $_provider.',
+                            'Vous choisirez votre opérateur sur la page GeniusPay.',
                             style: AppTypography.caption.copyWith(fontSize: 9),
                           ),
                         ],
@@ -755,7 +689,7 @@ class _RechargeSheetState extends State<_RechargeSheet> {
               ),
               const SizedBox(height: AppSpacing.md),
               PrimaryButton(
-                label: 'Continuer avec $_provider',
+                label: 'Continuer vers le paiement',
                 loading: _sending,
                 onPressed: _confirm,
               ),

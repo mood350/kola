@@ -79,9 +79,9 @@ Toujours cette forme, quel que soit le code HTTP :
 | `FORBIDDEN` | 403 | Authentifié mais pas le bon rôle |
 | `KYC_LIMIT_EXCEEDED` | 403 | Plafond du niveau KYC dépassé |
 | `NOT_FOUND` | 404 | Ressource inexistante |
-| `CONFLICT` | 409 | Doublon, ou état incompatible |
+| `CONFLICT` | 409 | Doublon, état incompatible, ou deux écritures simultanées sur la même ressource (rien n'a été enregistré : réessayez) |
 | `ACCOUNT_LOCKED` | 423 | Trop de PIN erronés — 15 min de blocage |
-| `TOO_MANY_REQUESTS` | 429 | Cooldown OTP non écoulé |
+| `TOO_MANY_REQUESTS` | 429 | Cooldown OTP non écoulé, ou trop de tentatives (codes demandés, PIN erronés) depuis la même adresse |
 | `INTERNAL_ERROR` | 500 | Anomalie serveur |
 
 ### Téléphones
@@ -112,7 +112,9 @@ POST /api/v1/auth/register/request-otp
   "resendAvailableAt": "2026-09-04T18:25:46Z" }
 ```
 
-Cooldown de **60 s** entre deux envois (`429` sinon). Un numéro déjà inscrit renvoie `409`.
+Cooldown de **60 s** entre deux envois (`429` sinon), et au plus 30 demandes par heure depuis une même adresse IP. Un numéro déjà inscrit renvoie `409`.
+
+La connexion refuse aussi (`429`) une adresse qui a cumulé 30 PIN erronés en 15 minutes. Un compte suspendu par le support perd l'accès immédiatement : son jeton d'accès répond `401` dès la requête suivante et ses refresh tokens sont révoqués.
 
 ### Étape 2 — vérifier le code
 
@@ -284,6 +286,39 @@ est le préalable à toute demande de crédit (§11).
 > Tant qu'un prêt est en cours, l'épargne est bloquée en garantie et le retrait répond
 > `INSUFFICIENT_FUNDS`. Les versements, eux, continuent de passer.
 
+### Dépôt Mobile Money (GeniusPay)
+
+| Méthode | Route | Corps |
+|---|---|---|
+| `POST` | `/payments/deposits` | `{ currency, amount, channel? }` + en-tête **`Idempotency-Key` obligatoire** |
+
+Répond **202** et **ne crédite rien** :
+
+```json
+{ "reference": "TXN-0483920117", "status": "PENDING", "amount": 5000,
+  "currency": "XOF", "checkoutUrl": "https://pay.genius.ci/..." }
+```
+
+Ouvrez `checkoutUrl` (navigateur ou WebView) : le client y choisit Wave, Orange Money, MTN, Moov
+ou carte et paie. Le compte `CURRENT` est crédité quand GeniusPay confirme — en général quelques
+secondes, au plus ~2 min si le webhook se perd. Suivez la ligne via `GET /transactions/{reference}`
+(ou le flux SSE) jusqu'à `COMPLETED` ou `FAILED`. GeniusPay renvoie ensuite le client vers
+`app.geniuspay.success-url` / `error-url` ; **ce retour n'est pas une preuve de paiement**, seul le
+statut de la transaction l'est.
+
+- XOF uniquement, **200 XOF minimum** (`400` sinon). Dépôt gratuit pour le client.
+- Même `Idempotency-Key` → même transaction et même lien, aucun second paiement ouvert.
+- `503 SERVICE_UNAVAILABLE` tant que les clés GeniusPay ne sont pas configurées, ou si GeniusPay
+  ne répond pas (la ligne passe alors `FAILED`).
+- Le plafond de solde KYC est vérifié à l'ouverture (`KYC_LIMIT_EXCEEDED`).
+
+**Mobile : envoyez `"channel": "APP"`.** GeniusPay renvoie alors le client sur
+`GET /payments/retour-app?statut=succes|echec` (page publique du backend, nécessite
+`app.geniuspay.public-base-url`), qui rouvre l'application par `kola://app/depot?statut=…`.
+Sans `channel`, le retour se fait vers l'espace web.
+
+`POST /webhooks/geniuspay` est appelé par GeniusPay, pas par les clients (public, signé HMAC).
+
 ---
 
 ## 7. Transactions
@@ -365,7 +400,8 @@ client qui reçoit un conflit ne sait pas si l'argent est parti.
 
 Règle : un UUID généré **une fois par intention de paiement**, conservé à travers les tentatives.
 Un nouveau paiement = une nouvelle clé. L'en-tête est optionnel pour ne pas casser les clients
-existants ; considérez-le comme obligatoire.
+existants ; considérez-le comme obligatoire. **80 caractères au plus** (`400` au-delà). La clé est
+propre à l'utilisateur : la même valeur envoyée par deux comptes donne deux paiements distincts.
 
 ---
 
@@ -919,6 +955,10 @@ Côté client, contester une de ses transactions (enveloppe `ApiResponse` habitu
 | `POST` | `/api/v1/disputes` | `{ transactionReference, tag, title }` |
 
 `tag` : `fraud`, `double_debit`, `p2p`.
+
+Seul **l'émetteur** d'une transaction **terminée** peut la contester (`400` sinon) : un destinataire
+qui « conteste » se ferait renvoyer l'argent du payeur. Un chargeback exécuté rembourse le montant
+**et les frais**, passe la transaction d'origine à `REVERSED` et écrit une ligne `CHARGEBACK`.
 
 Côté back-office (DTO brut) :
 

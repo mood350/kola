@@ -1,9 +1,10 @@
-import { apiFetch, queryString } from "@/lib/api";
+import { apiFetch, queryString, readTokens } from "@/lib/api";
 import type {
   AppNotification,
   AuthTokens,
   Beneficiary,
   CurrentUser,
+  DepositResponse,
   Loan,
   LoanCapacity,
   Merchant,
@@ -14,8 +15,10 @@ import type {
   ScheduledTransfer,
   ScoreBreakdown,
   Transaction,
+  UserResponse,
   Vault,
   Wallet,
+  WalletResponse,
 } from "@/lib/types";
 
 /**
@@ -37,11 +40,11 @@ import type {
    ------------------------------------------------------------------------ */
 
 export const authApi = {
-  /** POST /auth/login → paire de jetons. */
-  login(email: string, password: string) {
+  /** POST /auth/login {phone, pin} → jetons (+ profil, non conservé ici). */
+  login(phone: string, pin: string) {
     return apiFetch<AuthTokens>("/auth/login", {
       method: "POST",
-      body: { email, password },
+      body: { phone, pin },
       anonymous: true,
     });
   },
@@ -102,9 +105,14 @@ export const authApi = {
     });
   },
 
-  /** POST /auth/logout → 204. Le retrait des jetons locaux reste à la charge du client. */
+  /** POST /auth/logout {refreshToken} — révoque ce refresh token ; le retrait local reste au client. */
   logout() {
-    return apiFetch<void>("/auth/logout", { method: "POST" });
+    const refreshToken = readTokens()?.refreshToken;
+    return apiFetch<void>("/auth/logout", {
+      method: "POST",
+      body: { refreshToken },
+      anonymous: true,
+    });
   },
 };
 
@@ -113,8 +121,22 @@ export const authApi = {
    ------------------------------------------------------------------------ */
 
 export const userApi = {
-  me(signal?: AbortSignal) {
-    return apiFetch<CurrentUser>("/users/me", { signal });
+  /** GET /users/me, ramené à la forme `CurrentUser` que lisent les écrans. */
+  async me(signal?: AbortSignal): Promise<CurrentUser> {
+    const u = await apiFetch<UserResponse>("/users/me", { signal });
+    return {
+      id: u.id,
+      firstName: u.firstName,
+      lastName: u.lastName,
+      email: u.email,
+      phoneNumber: u.phone,
+      countryCode: u.country ?? "",
+      kycLevel: u.kycTier,
+      avatar: null,
+      lastKnownIp: null,
+      lastKnownUserAgent: null,
+      createdAt: u.createdAt,
+    };
   },
 
   updateProfile(input: {
@@ -146,11 +168,26 @@ export const userApi = {
    ------------------------------------------------------------------------ */
 
 export const walletApi = {
-  list(signal?: AbortSignal) {
-    return apiFetch<Wallet[]>("/wallets", { signal });
+  /**
+   * GET /wallets, compte courant en tête : c'est lui que les opérations
+   * créditent et débitent, l'épargne ne sert que de garantie aux prêts.
+   */
+  async list(signal?: AbortSignal): Promise<Wallet[]> {
+    const raw = await apiFetch<WalletResponse[]>("/wallets", { signal });
+    return raw
+      .map((w) => ({
+        id: w.id,
+        type: w.type,
+        currency: w.currency,
+        balance: w.totalBalance,
+        lockedBalance: w.lockedBalance,
+        availableBalance: w.availableBalance,
+        active: w.status === "ACTIVE",
+      }))
+      .sort((a, b) => (a.type === b.type ? 0 : a.type === "CURRENT" ? -1 : 1));
   },
 
-  get(id: number, signal?: AbortSignal) {
+  get(id: string, signal?: AbortSignal) {
     return apiFetch<Wallet>(`/wallets/${id}`, { signal });
   },
 
@@ -165,7 +202,7 @@ export const walletApi = {
 
 export const transactionApi = {
   deposit(input: {
-    walletId: number;
+    walletId: string;
     amount: number;
     externalReference?: string;
     idempotencyKey: string;
@@ -184,7 +221,7 @@ export const transactionApi = {
    * qui créditera.
    */
   depositByMobileMoney(input: {
-    walletId: number;
+    walletId: string;
     amount: number;
     mode: string;
     phoneNumber: string;
@@ -204,7 +241,7 @@ export const transactionApi = {
    * recrédite le montant et les frais.
    */
   withdrawByMobileMoney(input: {
-    walletId: number;
+    walletId: string;
     amount: number;
     mode: string;
     phoneNumber: string;
@@ -217,7 +254,7 @@ export const transactionApi = {
   },
 
   withdraw(input: {
-    walletId: number;
+    walletId: string;
     amount: number;
     idempotencyKey: string;
   }) {
@@ -228,7 +265,7 @@ export const transactionApi = {
   },
 
   transfer(input: {
-    sourceWalletId: number;
+    sourceWalletId: string;
     beneficiaryId: number;
     amount: number;
     description?: string;
@@ -241,7 +278,7 @@ export const transactionApi = {
   },
 
   payMerchant(input: {
-    sourceWalletId: number;
+    sourceWalletId: string;
     merchantCode: string;
     amount: number;
     idempotencyKey: string;
@@ -254,7 +291,7 @@ export const transactionApi = {
 
   /** GET /transactions/wallet/{id} — pagination Spring Data (page, size). */
   history(
-    walletId: number,
+    walletId: string,
     page: number,
     size: number,
     signal?: AbortSignal
@@ -276,6 +313,20 @@ export const transactionApi = {
    ------------------------------------------------------------------------ */
 
 export const paymentApi = {
+  /**
+   * POST /payments/deposits → 202, écriture EN ATTENTE, rien n'est crédité.
+   *
+   * La réponse porte `checkoutUrl`, la page GeniusPay où le client choisit son
+   * opérateur et paie ; le compte courant est crédité à la confirmation.
+   */
+  deposit(input: { currency: string; amount: number; idempotencyKey: string }) {
+    return apiFetch<DepositResponse>("/payments/deposits", {
+      method: "POST",
+      body: { currency: input.currency, amount: input.amount },
+      headers: { "Idempotency-Key": input.idempotencyKey },
+    });
+  },
+
   /** Opérateurs disponibles. Sans `country`, ceux du pays de l'utilisateur. */
   methods(country?: string, signal?: AbortSignal) {
     return apiFetch<PaymentMethods>(`/payments/methods${queryString({ country })}`, {
@@ -298,7 +349,7 @@ export const vaultApi = {
   },
 
   create(input: {
-    walletId: number;
+    walletId: string;
     name: string;
     purpose?: string;
     targetAmount?: number;
@@ -406,7 +457,7 @@ export const creditApi = {
   },
 
   apply(input: {
-    walletId: number;
+    walletId: string;
     requestedAmount: number;
     durationMonths: number;
     purpose?: string;
@@ -430,7 +481,7 @@ export const scheduledTransferApi = {
   },
 
   create(input: {
-    walletId: number;
+    walletId: string;
     targetVaultId?: number;
     frequency: ScheduleFrequency;
     executionDay: number;

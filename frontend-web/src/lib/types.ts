@@ -8,19 +8,59 @@
 
 /* --- Auth (com.kola.backend.auth) ---------------------------------------- */
 
-/** AuthenticationResponse — noms de champs en snake_case côté JSON. */
+/** Les deux jetons d'auth/dto/AuthResponse — le reste de la réponse n'est pas conservé. */
 export type AuthTokens = {
-  access_token: string;
-  refresh_token: string;
+  accessToken: string;
+  refreshToken: string;
 };
 
-/** GlobalExceptionHandler.ErrorResponse */
+/** auth/dto/AuthResponse, renvoyé par /auth/login et /auth/refresh. */
+export type AuthResponse = AuthTokens & {
+  tokenType: string;
+  expiresIn: number;
+  user: UserResponse;
+};
+
+/** common/dto/ErrorResponse */
 export type ApiErrorBody = {
   code: string;
   message: string;
-  details: Record<string, string>;
+  fieldErrors?: Record<string, string>;
   path: string;
   timestamp: string;
+};
+
+/** user/dto/UserResponse — brut ; `CurrentUser` en est la vue utilisée par les écrans. */
+export type UserResponse = {
+  id: string;
+  firstName: string;
+  lastName: string;
+  phone: string;
+  email: string | null;
+  country: string | null;
+  kycTier: KycLevel;
+  status: string;
+  createdAt: string | null;
+};
+
+/** wallet/dto/WalletResponse — brut ; `Wallet` en est la vue utilisée par les écrans. */
+export type WalletResponse = {
+  id: string;
+  currency: string;
+  type: "CURRENT" | "SAVINGS";
+  availableBalance: number;
+  lockedBalance: number;
+  totalBalance: number;
+  status: string;
+};
+
+/** payment/controller/PaymentController.DepositResponse */
+export type DepositResponse = {
+  reference: string;
+  status: TransactionStatus;
+  amount: number;
+  currency: string;
+  checkoutUrl: string | null;
 };
 
 /* --- Utilisateur (user/UserResponse) -------------------------------------- */
@@ -28,7 +68,7 @@ export type ApiErrorBody = {
 export type KycLevel = "TIER_0" | "TIER_1" | "TIER_2" | "TIER_3";
 
 export type CurrentUser = {
-  id: number;
+  id: string;
   firstName: string;
   lastName: string;
   email: string | null;
@@ -45,7 +85,9 @@ export type CurrentUser = {
 /* --- Wallet (wallet/WalletResponse) --------------------------------------- */
 
 export type Wallet = {
-  id: number;
+  id: string;
+  /** CURRENT (opérations) ou SAVINGS (garantie des prêts), même devise. */
+  type: "CURRENT" | "SAVINGS";
   currency: string;
   balance: number;
   lockedBalance: number;
@@ -70,13 +112,14 @@ export type TransactionType =
 
 export type TransactionStatus =
   | "PENDING"
+  | "COMPLETED"
   | "SUCCESS"
   | "FAILED"
   | "CANCELLED"
   | "REFUNDED";
 
 export type Transaction = {
-  id: number;
+  id: string;
   /** Clé d'accès publique : GET /api/transactions/{reference}. */
   reference: string;
   type: TransactionType;

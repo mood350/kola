@@ -1,67 +1,61 @@
 "use client";
 
-import { useCallback, useState } from "react";
+import { Suspense, useEffect, useState } from "react";
+import { useSearchParams } from "next/navigation";
 import { useSession } from "@/lib/session";
-import { paymentApi, transactionApi } from "@/lib/services";
+import { paymentApi } from "@/lib/services";
 import { newIdempotencyKey } from "@/lib/api";
-import { describeActionError, useResource } from "@/lib/use-resource";
-import { Alert, Button, Card, Field, Input, SkeletonList } from "@/components/ui/primitives";
+import { describeActionError } from "@/lib/use-resource";
+import { Alert, Button, Card } from "@/components/ui/primitives";
 import { PageHeader } from "@/components/layout/page-header";
 import { AmountField, parseAmount } from "@/components/money/amount-field";
-import { NoWalletNotice, WalletPicker } from "@/components/money/wallet-picker";
+import { NoWalletNotice } from "@/components/money/wallet-picker";
 import { OperationResult } from "@/components/money/operation-result";
-import { OperatorPicker } from "@/components/money/operator-picker";
-import { ModeSwitch } from "@/components/money/mode-switch";
-import { isValidPhone, normalizePhone } from "@/lib/countries";
-import type { Transaction } from "@/lib/types";
+import type { DepositResponse, Transaction } from "@/lib/types";
+
+/** Plancher de GeniusPay (`app.geniuspay.minimum-amount`). */
+const MINIMUM = 200;
 
 /**
- * Dépôt : par Mobile Money, ou en mode test.
+ * Dépôt Mobile Money via GeniusPay.
  *
- * ═══ DEUX CHEMINS QUI N'ONT RIEN À VOIR ═══
- *
- * MOBILE MONEY appelle vraiment l'opérateur. Où le client valide dépend de ce
- * que le compte marchand autorise : une demande de débit sur son téléphone
- * (prélèvement direct), ou une page de paiement chez le prestataire — c'est
- * `directCharge` qui le dit, et l'écran l'annonce avant la saisie. Dans les
- * deux cas l'écriture naît EN ATTENTE et le portefeuille n'est crédité qu'à la
- * confirmation du prestataire, par webhook.
- *
- * TEST crédite immédiatement, sans qu'aucun argent n'existe. C'est le
- * comportement historique de `POST /transactions/deposit`, conservé pour
- * développer et démontrer sans compte marchand. Il est signalé comme tel à
- * l'écran : un mode qui fabrique de l'argent ne doit jamais pouvoir être pris
- * pour le mode normal.
- *
- * ⚠️ Cette route de test doit disparaître — ou être réservée aux
- * administrateurs — avant toute mise en production : en l'état, n'importe quel
- * utilisateur peut se créditer ce qu'il veut.
+ * Le client saisit un montant, le backend ouvre une écriture EN ATTENTE et
+ * renvoie la page de paiement GeniusPay, où il choisit Wave, Orange Money,
+ * MTN, Moov ou carte. Le compte courant n'est crédité qu'à la confirmation de
+ * GeniusPay (webhook ou rapprochement) — jamais par le retour du navigateur
+ * sur `?statut=succes`, qu'importe qui peut taper dans une barre d'adresse.
  *
  * ═══ LA CLÉ D'IDEMPOTENCE ═══
  *
  * Créée avec l'intention, pas à l'envoi, et renouvelée seulement après un
- * succès ou un changement d'intention. Si la réponse se perd et que
- * l'utilisateur relance, le backend reconnaît la même clé et ne crédite pas
- * deux fois.
+ * succès ou un changement de montant. Un double clic ou une réponse perdue
+ * rejoue la même clé : le backend rend la même écriture et le même lien, pas un
+ * second paiement.
  */
 export default function DepositPage() {
-  const { activeWallet, reloadWallets } = useSession();
-
-  const loadMethods = useCallback(
-    (signal: AbortSignal) => paymentApi.methods(undefined, signal),
-    []
+  return (
+    /* `useSearchParams` impose une frontière de suspense au pré-rendu. */
+    <Suspense fallback={null}>
+      <DepositForm />
+    </Suspense>
   );
-  const methods = useResource(loadMethods);
+}
 
-  const [mode, setMode] = useState<"mobile" | "test">("mobile");
+function DepositForm() {
+  const { activeWallet, reloadWallets } = useSession();
+  const returned = useSearchParams().get("statut");
+
   const [amount, setAmount] = useState("");
-  const [operator, setOperator] = useState<string | null>(null);
-  const [phone, setPhone] = useState("");
-  const [reference, setReference] = useState("");
   const [idempotencyKey, setIdempotencyKey] = useState(newIdempotencyKey);
   const [error, setError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const [result, setResult] = useState<Transaction | null>(null);
+
+  /* Retour de GeniusPay : le webhook arrive en général dans la foulée, relire
+     les soldes montre le crédit sans attendre une navigation. */
+  useEffect(() => {
+    if (returned === "succes") void reloadWallets();
+  }, [returned, reloadWallets]);
 
   if (!activeWallet) {
     return (
@@ -72,39 +66,28 @@ export default function DepositPage() {
     );
   }
 
-  const value = parseAmount(amount, { min: 1 });
-  const phoneOk = isValidPhone(phone);
-  const canSubmit =
-    value !== null && (mode === "test" || (operator !== null && phoneOk));
+  const value = parseAmount(amount, { min: MINIMUM });
+
+  const changeAmount = (next: string) => {
+    setAmount(next);
+    /* Autre montant, autre intention : garder la clé ferait rendre l'ancien
+       dépôt au lieu d'ouvrir celui-ci. */
+    setIdempotencyKey(newIdempotencyKey());
+  };
 
   const handleSubmit = async (event: React.FormEvent) => {
     event.preventDefault();
-    if (!canSubmit || value === null) return;
+    if (value === null) return;
 
     setError(null);
     setSubmitting(true);
     try {
-      const transaction =
-        mode === "mobile"
-          ? await transactionApi.depositByMobileMoney({
-              walletId: activeWallet.id,
-              amount: value,
-              mode: operator!,
-              phoneNumber: normalizePhone(phone),
-              idempotencyKey,
-            })
-          : await transactionApi.deposit({
-              walletId: activeWallet.id,
-              amount: value,
-              externalReference: reference.trim() || undefined,
-              idempotencyKey,
-            });
-
-      setResult(transaction);
-      /* Le solde affiché partout ailleurs doit suivre : en mode test il a
-         changé tout de suite, en Mobile Money il changera au webhook — dans les
-         deux cas, relire est la seule façon d'être juste. */
-      await reloadWallets();
+      const deposit = await paymentApi.deposit({
+        currency: activeWallet.currency,
+        amount: value,
+        idempotencyKey,
+      });
+      setResult(toTransaction(deposit));
     } catch (caught) {
       setError(describeActionError(caught));
     } finally {
@@ -115,15 +98,8 @@ export default function DepositPage() {
   const restart = () => {
     setResult(null);
     setAmount("");
-    setReference("");
-    /* Nouvelle intention, nouvelle clé : réutiliser la précédente ferait
-       ignorer ce second dépôt par la déduplication du backend. */
     setIdempotencyKey(newIdempotencyKey());
   };
-
-  const available = methods.data?.available ?? [];
-  const providerEnabled = methods.data?.providerEnabled ?? false;
-  const directCharge = methods.data?.directCharge ?? false;
 
   return (
     <>
@@ -134,117 +110,65 @@ export default function DepositPage() {
         backLabel="Accueil"
       />
 
+      {returned === "succes" && !result ? (
+        <Alert tone="positive" title="Paiement transmis">
+          Votre compte sera crédité dès que l&apos;opérateur aura confirmé,
+          en général en quelques secondes. Suivez-le dans vos transactions.
+        </Alert>
+      ) : null}
+      {returned === "echec" && !result ? (
+        <Alert tone="warning" title="Paiement non abouti">
+          Aucun montant n&apos;a été crédité. Vous pouvez recommencer.
+        </Alert>
+      ) : null}
+
       {result ? (
-        <OperationResult
-          transaction={result}
-          onRestart={restart}
-          restartLabel="Nouveau dépôt"
-        />
+        <OperationResult transaction={result} onRestart={restart} restartLabel="Nouveau dépôt" />
       ) : (
         <Card>
           <form onSubmit={handleSubmit} className="space-y-5" noValidate>
             {error ? <Alert tone="danger">{error}</Alert> : null}
 
-            <ModeSwitch
-              value={mode}
-              onChange={setMode}
-              realLabel="Mobile Money"
-              realHint="Débit réel sur votre compte opérateur"
-              testLabel="Test"
-              testHint="Crédit fictif, sans argent réel"
-            />
-
-            <WalletPicker label="Compte à créditer" />
-
             <AmountField
               value={amount}
-              onChange={setAmount}
+              onChange={changeAmount}
               quickAmounts={[1000, 5000, 10_000, 25_000]}
             />
 
-            {mode === "mobile" ? (
-              <>
-                {methods.loading ? (
-                  <SkeletonList rows={1} />
-                ) : (
-                  <>
-                    {!providerEnabled ? (
-                      <Alert tone="warning" title="Paiement réel indisponible">
-                        Le prestataire de paiement n&apos;est pas configuré sur ce
-                        serveur. Utilisez le mode test, ou renseignez les clés
-                        FedaPay côté backend.
-                      </Alert>
-                    ) : null}
+            <p className="text-sm text-ink-500">
+              Vous choisirez votre opérateur (Wave, Orange Money, MTN, Moov) ou la
+              carte sur la page sécurisée de GeniusPay. Dépôt gratuit, minimum{" "}
+              {MINIMUM} {activeWallet.currency}.
+            </p>
 
-                    <OperatorPicker
-                      methods={available}
-                      selected={operator}
-                      onSelect={setOperator}
-                      disabled={!providerEnabled}
-                    />
-
-                    <Field
-                      label="Numéro Mobile Money"
-                      htmlFor="phone"
-                      error={
-                        phone !== "" && !phoneOk
-                          ? "Numéro attendu au format international, ex : +22890000000"
-                          : null
-                      }
-                      hint={
-                        directCharge
-                          ? "Le numéro qui sera débité. Vous validerez la demande sur votre téléphone."
-                          : "Le numéro qui sera débité. Vous terminerez le paiement sur la page sécurisée du prestataire."
-                      }
-                    >
-                      <Input
-                        id="phone"
-                        type="tel"
-                        inputMode="tel"
-                        value={phone}
-                        invalid={phone !== "" && !phoneOk}
-                        onChange={(event) => setPhone(event.target.value)}
-                        placeholder="+22890000000"
-                        disabled={!providerEnabled}
-                      />
-                    </Field>
-                  </>
-                )}
-              </>
-            ) : (
-              <>
-                <Alert tone="info">
-                  Aucun argent réel n&apos;est déplacé : le compte est crédité
-                  directement. Réservé au développement et aux démonstrations.
-                </Alert>
-
-                <Field
-                  label="Référence externe"
-                  htmlFor="reference"
-                  hint="Facultatif — le numéro du reçu de votre agent."
-                >
-                  <Input
-                    id="reference"
-                    value={reference}
-                    onChange={(event) => setReference(event.target.value)}
-                    placeholder="Ex : MM-2026-0842"
-                  />
-                </Field>
-              </>
-            )}
-
-            <Button
-              type="submit"
-              size="lg"
-              full
-              loading={submitting}
-              disabled={!canSubmit || (mode === "mobile" && !providerEnabled)}
-            >
-              {mode === "mobile" ? "Envoyer la demande" : "Créditer (test)"}
+            <Button type="submit" size="lg" full loading={submitting} disabled={value === null}>
+              Continuer vers le paiement
             </Button>
           </form>
         </Card>
       )}
     </>
   );
+}
+
+/** La réponse du dépôt, sous la forme que lit `OperationResult` (lien de paiement compris). */
+function toTransaction(deposit: DepositResponse): Transaction {
+  return {
+    id: deposit.reference,
+    reference: deposit.reference,
+    type: "DEPOSIT",
+    status: deposit.status,
+    amount: deposit.amount,
+    fee: 0,
+    currency: deposit.currency,
+    receiverCurrency: null,
+    exchangeRate: null,
+    walletId: null,
+    receiverPhoneNumber: null,
+    receiverCountryCode: null,
+    description: "Dépôt Mobile Money",
+    idempotencyKey: null,
+    paymentUrl: deposit.checkoutUrl,
+    createdAt: new Date().toISOString(),
+  };
 }

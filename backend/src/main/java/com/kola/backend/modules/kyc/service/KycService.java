@@ -30,6 +30,9 @@ import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.web.multipart.MultipartFile;
 
+import java.io.IOException;
+import java.io.InputStream;
+import java.nio.charset.StandardCharsets;
 import java.time.Instant;
 import java.util.EnumSet;
 import java.util.List;
@@ -295,6 +298,31 @@ public class KycService {
             throw new BadRequestException("Unsupported file type. Allowed: "
                     + String.join(", ", upload.getAllowedContentTypes()));
         }
+        // The declared type is whatever the client wrote; the first bytes are what the file is.
+        if (!startsLike(contentType.toLowerCase(), head(file))) {
+            throw new BadRequestException("The file content does not match its type (" + contentType + ")");
+        }
+    }
+
+    private static byte[] head(MultipartFile file) {
+        try (InputStream in = file.getInputStream()) {
+            return in.readNBytes(12);
+        } catch (IOException ex) {
+            throw new BadRequestException("The document file could not be read");
+        }
+    }
+
+    /** Magic numbers of the allowed formats; a type with no known signature is refused. */
+    static boolean startsLike(String contentType, byte[] head) {
+        String ascii = new String(head, StandardCharsets.ISO_8859_1);
+        return switch (contentType) {
+            case "image/jpeg" -> head.length >= 3 && (head[0] & 0xFF) == 0xFF && (head[1] & 0xFF) == 0xD8
+                    && (head[2] & 0xFF) == 0xFF;
+            case "image/png" -> head.length >= 4 && (head[0] & 0xFF) == 0x89 && ascii.startsWith("PNG", 1);
+            case "image/webp" -> ascii.startsWith("RIFF") && ascii.length() >= 12 && ascii.startsWith("WEBP", 8);
+            case "application/pdf" -> ascii.startsWith("%PDF");
+            default -> false;
+        };
     }
 
     /** A file on its way to a reviewer. */

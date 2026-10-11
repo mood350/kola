@@ -11,12 +11,15 @@ import com.kola.backend.modules.wallet.dto.WalletAggregate;
 import com.kola.backend.modules.wallet.entity.Wallet;
 import com.kola.backend.modules.wallet.entity.WalletStatus;
 import com.kola.backend.modules.wallet.repository.WalletRepository;
+import jakarta.persistence.EntityManager;
+import jakarta.persistence.LockModeType;
 import lombok.RequiredArgsConstructor;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.math.BigDecimal;
 import java.util.List;
+import java.util.stream.Stream;
 import java.util.UUID;
 
 /**
@@ -37,6 +40,7 @@ public class WalletService {
 
     private final WalletRepository walletRepository;
     private final UserService userService;
+    private final EntityManager entityManager;
 
     // --- Wallet lifecycle ---------------------------------------------------
 
@@ -171,6 +175,15 @@ public class WalletService {
         return wallet;
     }
 
+    /**
+     * Locks several wallets up front, always in id order. Two opposite transfers (A to B and B to A)
+     * that each locked their own side first would wait on each other forever.
+     */
+    @Transactional
+    public void lockInOrder(UUID... walletIds) {
+        Stream.of(walletIds).distinct().sorted().forEach(this::lockForUpdate);
+    }
+
     // --- Admin aggregates (KOLA.md 4.5) --------------------------
 
     /**
@@ -185,9 +198,18 @@ public class WalletService {
 
     // --- Guards ---------------------------------------------------------
 
+    /**
+     * A refresh, not a locking query: when the wallet was already read earlier in this transaction,
+     * a query hands back that stale copy, and the move would then fail on its version instead of
+     * waiting for the previous one and seeing its balance. Flushed first, or a refresh would throw
+     * away this transaction's own pending writes (a wallet created a moment ago, an earlier move).
+     */
     private Wallet lockForUpdate(UUID walletId) {
-        return walletRepository.findByIdForUpdate(walletId)
+        Wallet wallet = walletRepository.findById(walletId)
                 .orElseThrow(() -> new ResourceNotFoundException("Wallet not found: " + walletId));
+        entityManager.flush();
+        entityManager.refresh(wallet, LockModeType.PESSIMISTIC_WRITE);
+        return wallet;
     }
 
     private void requirePositive(BigDecimal amount) {

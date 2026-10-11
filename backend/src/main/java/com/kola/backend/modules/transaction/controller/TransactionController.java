@@ -134,7 +134,7 @@ public class TransactionController {
             @Valid @RequestBody TransferRequest request,
             @RequestHeader(value = "Idempotency-Key", required = false) String idempotencyKey) {
         TransactionResponse tx = transactionMapper.toResponse(
-                transactionService.executeIdempotent(idempotencyKey,
+                transactionService.executeIdempotent(currentUser.id(), idempotencyKey,
                         () -> transactionService.transfer(currentUser.id(), request)));
         return ResponseEntity.status(HttpStatus.CREATED).body(ApiResponse.ok("Transfer completed", tx));
     }
@@ -146,7 +146,7 @@ public class TransactionController {
             @Valid @RequestBody MerchantPaymentRequest request,
             @RequestHeader(value = "Idempotency-Key", required = false) String idempotencyKey) {
         TransactionResponse tx = transactionMapper.toResponse(
-                transactionService.executeIdempotent(idempotencyKey,
+                transactionService.executeIdempotent(currentUser.id(), idempotencyKey,
                         () -> transactionService.payMerchant(currentUser.id(), request)));
         return ResponseEntity.status(HttpStatus.CREATED).body(ApiResponse.ok("Payment completed", tx));
     }
@@ -158,7 +158,7 @@ public class TransactionController {
             @Valid @RequestBody CashOutRequest request,
             @RequestHeader(value = "Idempotency-Key", required = false) String idempotencyKey) {
         TransactionResponse tx = transactionMapper.toResponse(
-                transactionService.executeIdempotent(idempotencyKey,
+                transactionService.executeIdempotent(currentUser.id(), idempotencyKey,
                         () -> transactionService.cashOut(currentUser.id(), request)));
         return ResponseEntity.status(HttpStatus.CREATED).body(ApiResponse.ok("Cash-out completed", tx));
     }
@@ -170,7 +170,7 @@ public class TransactionController {
             @Valid @RequestBody BillPaymentRequest request,
             @RequestHeader(value = "Idempotency-Key", required = false) String idempotencyKey) {
         TransactionResponse tx = transactionMapper.toResponse(
-                transactionService.executeIdempotent(idempotencyKey,
+                transactionService.executeIdempotent(currentUser.id(), idempotencyKey,
                         () -> transactionService.payBill(currentUser.id(), request)));
         return ResponseEntity.status(HttpStatus.CREATED).body(ApiResponse.ok("Bill payment completed", tx));
     }

@@ -14,6 +14,7 @@ import java.util.UUID;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatCode;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 class TransactionEventBroadcasterTest {
 
@@ -23,6 +24,18 @@ class TransactionEventBroadcasterTest {
     void subscribeReturnsAUsableEmitter() {
         SseEmitter emitter = broadcaster.subscribe(UUID.randomUUID());
         assertThat(emitter).isNotNull();
+    }
+
+    @Test
+    void aFourthStreamClosesTheOldest() {
+        UUID userId = UUID.randomUUID();
+        SseEmitter oldest = broadcaster.subscribe(userId);
+        broadcaster.subscribe(userId);
+        broadcaster.subscribe(userId);
+        SseEmitter newest = broadcaster.subscribe(userId);
+
+        assertThatThrownBy(() -> oldest.send("x")).isInstanceOf(IllegalStateException.class);
+        assertThatCode(() -> newest.send("x")).doesNotThrowAnyException();
     }
 
     @Test

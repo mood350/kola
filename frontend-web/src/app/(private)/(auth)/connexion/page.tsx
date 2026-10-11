@@ -9,12 +9,11 @@ import { Alert, Button, Field, Input } from "@/components/ui/primitives";
 import { PasswordInput } from "@/components/ui/password-input";
 
 /**
- * Connexion.
+ * Connexion : numéro de téléphone + PIN, comme sur le mobile.
  *
- * Un seul chemin : e-mail + mot de passe. Il n'y a pas de connexion par code à
- * usage unique côté backend — l'écran OTP du mobile est réservé à une
- * éventuelle double authentification et n'est câblé nulle part
- * (cf. `app_routes.dart`). Ne pas en inventer une ici.
+ * Le numéro est envoyé tel que saisi — `90000000`, `+228 90 00 00 00` et
+ * `0022890000000` désignent le même compte, c'est le backend qui normalise
+ * (`PhoneNumbers`). Le valider ici en rejetterait des formes qu'il accepte.
  */
 export default function LoginPage() {
   return (
@@ -31,8 +30,8 @@ function LoginForm() {
   const router = useRouter();
   const searchParams = useSearchParams();
 
-  const [email, setEmail] = useState("");
-  const [password, setPassword] = useState("");
+  const [phone, setPhone] = useState("");
+  const [pin, setPin] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
 
@@ -42,7 +41,7 @@ function LoginForm() {
     setSubmitting(true);
 
     try {
-      await login(email.trim(), password);
+      await login(phone.trim(), pin);
       /* Retour à la page demandée avant la redirection. `startsWith("/")`
          écarte une destination absolue : sans ce contrôle, un lien
          `?suite=https://…` transformerait cet écran en tremplin de
@@ -67,49 +66,43 @@ function LoginForm() {
       <form onSubmit={handleSubmit} className="mt-8 space-y-4" noValidate>
         {error ? <Alert tone="danger">{error}</Alert> : null}
 
-        <Field label="Adresse e-mail" htmlFor="email">
+        <Field label="Numéro de téléphone" htmlFor="phone">
           <Input
-            id="email"
-            type="email"
-            autoComplete="email"
+            id="phone"
+            type="tel"
+            inputMode="tel"
+            autoComplete="tel"
             required
-            value={email}
-            onChange={(event) => setEmail(event.target.value)}
-            placeholder="vous@exemple.com"
+            value={phone}
+            onChange={(event) => setPhone(event.target.value)}
+            placeholder="+228 90 00 00 00"
           />
         </Field>
 
-        <Field label="Mot de passe" htmlFor="password">
+        <Field label="Code PIN" htmlFor="pin" hint="4 à 6 chiffres">
           <PasswordInput
-            id="password"
+            id="pin"
+            inputMode="numeric"
             autoComplete="current-password"
+            maxLength={6}
             required
-            value={password}
-            onChange={(event) => setPassword(event.target.value)}
-            placeholder="••••••••"
+            value={pin}
+            onChange={(event) => setPin(event.target.value.replace(/\D/g, ""))}
+            placeholder="••••"
           />
         </Field>
-
-        <div className="flex justify-end">
-          <Link
-            href="/mot-de-passe-oublie"
-            className="text-sm font-medium text-kola-600 hover:underline"
-          >
-            Mot de passe oublié ?
-          </Link>
-        </div>
 
         <Button type="submit" size="lg" full loading={submitting}>
           Se connecter
         </Button>
       </form>
 
-      {/* Le verrouillage automatique après cinq échecs est une règle du backend
-          (`AuthenticationService`), pas un incident : l'annoncer ici évite de
-          la découvrir au moment où le compte se ferme pour trente minutes. */}
+      {/* Le verrouillage après plusieurs PIN erronés est une règle du backend
+          (`app.security.auth.max-pin-attempts`) : l'annoncer évite de la
+          découvrir au moment où le compte se ferme. */}
       <p className="mt-6 text-xs text-ink-400">
-        Après cinq tentatives infructueuses, votre compte est verrouillé pendant
-        30 minutes.
+        Après plusieurs codes PIN erronés, votre compte est verrouillé
+        temporairement.
       </p>
 
       <p className="mt-8 border-t border-line pt-6 text-sm text-ink-600">

@@ -47,6 +47,8 @@ class CreditFlowIntegrationTest {
     private CreditScoreRepository creditScoreRepository;
     @Autowired
     private LoanRepository loanRepository;
+    @Autowired
+    private com.kola.backend.modules.transaction.repository.TransactionRepository transactionRepository;
 
     private UUID userId;
     private Wallet current;
@@ -227,6 +229,15 @@ class CreditFlowIntegrationTest {
         Wallet released = walletService.getById(savings.getId());
         assertThat(released.getLockedBalance()).isEqualByComparingTo("0");
         assertThat(released.getAvailableBalance()).isEqualByComparingTo("500000");
+
+        // Money leaving the wallet: recorded on the source side, so scoring never reads it as income.
+        var repayment = transactionRepository.findAll().stream()
+                .filter(t -> t.getType() == com.kola.backend.common.enums.TransactionType.LOAN_REPAYMENT
+                        && userId.equals(t.getSenderId()))
+                .findFirst().orElseThrow();
+        assertThat(repayment.getSourceWalletId()).isEqualTo(current.getId());
+        assertThat(repayment.getDestinationWalletId()).isNull();
+        assertThat(repayment.getRecipientId()).isNull();
     }
 
     @Test

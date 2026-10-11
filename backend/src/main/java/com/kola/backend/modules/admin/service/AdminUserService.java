@@ -8,6 +8,7 @@ import com.kola.backend.common.enums.LoanStatus;
 import com.kola.backend.common.enums.UserStatus;
 import com.kola.backend.exception.BadRequestException;
 import com.kola.backend.exception.ConflictException;
+import com.kola.backend.modules.auth.service.RefreshTokenService;
 import com.kola.backend.modules.admin.dto.ClientUserResponse;
 import com.kola.backend.modules.admin.dto.KycSubmissionResponse;
 import com.kola.backend.modules.admin.security.CurrentAdmin;
@@ -66,6 +67,7 @@ public class AdminUserService {
     private final KycDocumentRepository kycDocumentRepository;
     private final KycService kycService;
     private final AuditService auditService;
+    private final RefreshTokenService refreshTokenService;
 
     // --- listing ----------------------------------------------------------
 
@@ -114,6 +116,31 @@ public class AdminUserService {
                 "User", userId.toString());
 
         log.info("Admin {} unblocked user {}", admin.email(), userId);
+        return toClientUser(user);
+    }
+
+    /**
+     * Cuts an account off at once: the token filter refuses its access tokens from the next request,
+     * every refresh token is revoked, and {@code TransactionService} moves no money out of it.
+     * {@link #unblock} lifts it.
+     */
+    @Transactional
+    public ClientUserResponse suspend(CurrentAdmin admin, UUID userId) {
+        User user = userService.getById(userId);
+        UserStatus previous = user.getStatus();
+        if (previous != UserStatus.ACTIVE) {
+            throw new ConflictException("Ce compte est déjà " + state(previous).toLowerCase());
+        }
+
+        user.setStatus(UserStatus.SUSPENDED);
+        userService.save(user);
+        refreshTokenService.revokeAllForUser(userId);
+
+        auditService.record(admin, MODULE, "Suspension du compte de " + user.getFullName(),
+                AuditService.diff(state(previous), state(UserStatus.SUSPENDED)),
+                "User", userId.toString());
+
+        log.warn("Admin {} suspended user {}", admin.email(), userId);
         return toClientUser(user);
     }
 

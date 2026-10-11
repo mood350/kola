@@ -1,6 +1,10 @@
 package com.kola.backend.modules.auth.controller;
 
 import com.kola.backend.common.dto.ApiResponse;
+import com.kola.backend.common.util.AttemptLimiter;
+import com.kola.backend.exception.AccountLockedException;
+import com.kola.backend.exception.TooManyRequestsException;
+import com.kola.backend.exception.UnauthorizedException;
 import com.kola.backend.modules.auth.dto.AuthResponse;
 import com.kola.backend.modules.auth.dto.ChangePinRequest;
 import com.kola.backend.modules.auth.dto.LoginRequest;
@@ -29,6 +33,7 @@ import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RestController;
 
+import java.time.Duration;
 import java.time.Instant;
 import java.util.Map;
 
@@ -41,10 +46,20 @@ public class AuthController {
     private final AuthenticationService authenticationService;
     private final EmailVerificationService emailVerificationService;
 
+    // shortcut: generous per-IP budgets because mobile carriers put many customers behind one
+    // address (CGNAT); tighten per phone number at the SMS gateway if abuse shows up.
+    /** Every code is an SMS Kola pays for: a script looping over numbers must not run up the bill. */
+    private final AttemptLimiter otpRequestsByIp = new AttemptLimiter(30, Duration.ofHours(1));
+    /** Wrong PINs per address: five lock one account, this keeps one address from locking out many. */
+    private final AttemptLimiter failedLoginsByIp = new AttemptLimiter(30, Duration.ofMinutes(15));
+
     @PostMapping("/register/request-otp")
     @Operation(summary = "Step 1: send a one-time code to a phone number")
     public ResponseEntity<ApiResponse<OtpRequestedResponse>> requestRegistrationOtp(
-            @Valid @RequestBody RequestOtpRequest request) {
+            @Valid @RequestBody RequestOtpRequest request, HttpServletRequest httpRequest) {
+        if (!otpRequestsByIp.tryAcquire(clientIp(httpRequest))) {
+            throw new TooManyRequestsException("Trop de codes demandés. Réessayez plus tard.");
+        }
         return ResponseEntity.ok(ApiResponse.ok("Code sent by SMS",
                 authenticationService.requestRegistrationOtp(request)));
     }
@@ -70,8 +85,17 @@ public class AuthController {
     @Operation(summary = "Log in with a phone number and a PIN")
     public ResponseEntity<ApiResponse<AuthResponse>> login(@Valid @RequestBody LoginRequest request,
                                                            HttpServletRequest httpRequest) {
-        AuthResponse response = authenticationService.login(request, userAgent(httpRequest), clientIp(httpRequest));
-        return ResponseEntity.ok(ApiResponse.ok("Logged in", response));
+        String ip = clientIp(httpRequest);
+        if (failedLoginsByIp.exhausted(ip)) {
+            throw new TooManyRequestsException("Trop de tentatives de connexion. Réessayez dans 15 minutes.");
+        }
+        try {
+            AuthResponse response = authenticationService.login(request, userAgent(httpRequest), ip);
+            return ResponseEntity.ok(ApiResponse.ok("Logged in", response));
+        } catch (UnauthorizedException | AccountLockedException ex) {
+            failedLoginsByIp.record(ip);
+            throw ex;
+        }
     }
 
     @PostMapping("/refresh")
@@ -132,12 +156,13 @@ public class AuthController {
         return request.getHeader(HttpHeaders.USER_AGENT);
     }
 
-    /** Behind a load balancer the real address is in X-Forwarded-For, first entry. */
+    /**
+     * Never read X-Forwarded-For here: any caller can write it, and the rate limits above would
+     * then be keyed on whatever they chose. Behind a proxy, {@code server.forward-headers-strategy=native}
+     * makes Tomcat put the real client in getRemoteAddr — and only when the header comes from a
+     * trusted internal proxy.
+     */
     private static String clientIp(HttpServletRequest request) {
-        String forwarded = request.getHeader("X-Forwarded-For");
-        if (forwarded != null && !forwarded.isBlank()) {
-            return forwarded.split(",")[0].trim();
-        }
         return request.getRemoteAddr();
     }
 }

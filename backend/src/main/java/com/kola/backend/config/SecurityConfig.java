@@ -81,7 +81,11 @@ public class SecurityConfig {
                                 "/api/v1/auth/logout",
                                 // Back-office sign-in: reachable before a token exists.
                                 "/api/v1/admin/auth/login",
-                                "/api/v1/admin/auth/password-reset-request"
+                                "/api/v1/admin/auth/password-reset-request",
+                                // Called by GeniusPay, not a user: the HMAC signature is the lock.
+                                "/api/v1/webhooks/geniuspay",
+                                // Browser bridge back into the mobile app after paying; carries no data.
+                                "/api/v1/payments/retour-app"
                         ).permitAll()
                         // Admin back-office (KOLA.md 4.5): disputes, chargebacks, forced vault
                         // closure. hasRole matches the ROLE_ prefix that Role.authority() emits.

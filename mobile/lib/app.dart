@@ -55,8 +55,43 @@ class KolaApp extends StatelessWidget {
         GlobalCupertinoLocalizations.delegate,
       ],
       home: const _KolaRoot(),
+      onGenerateRoute: depositReturnRoute,
     );
   }
+}
+
+/// Retour de la page de paiement GeniusPay (`kola://app/depot?statut=…`).
+///
+/// Le moteur Flutter pousse le lien comme une route nommée `/depot?statut=…`.
+/// On répond par une boîte de dialogue plutôt qu'un écran : l'app reste où
+/// elle était, et le solde se met à jour seul (flux temps réel de
+/// `KolaDataProvider`). Le statut ne prouve rien — seule la confirmation de
+/// GeniusPay au backend crédite — d'où « dès la confirmation ».
+Route<void>? depositReturnRoute(RouteSettings settings) {
+  final uri = Uri.tryParse(settings.name ?? '');
+  if (uri == null || !uri.path.endsWith('/depot')) return null;
+  final paid = uri.queryParameters['statut'] == 'succes';
+  return RawDialogRoute<void>(
+    settings: settings,
+    barrierDismissible: true,
+    barrierLabel: 'Fermer',
+    barrierColor: Colors.black54,
+    pageBuilder: (context, _, _) => AlertDialog(
+      title: Text(paid ? 'Paiement transmis' : 'Paiement non abouti'),
+      content: Text(
+        paid
+            ? 'Votre compte sera crédité dès la confirmation de l’opérateur, '
+                  'en général en quelques secondes.'
+            : 'Aucun montant n’a été débité ni crédité. Vous pouvez recommencer.',
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.of(context).pop(),
+          child: const Text('OK'),
+        ),
+      ],
+    ),
+  );
 }
 
 class _KolaRoot extends StatefulWidget {

@@ -14,12 +14,27 @@ class WalletService {
     );
   }
 
-  /// Recharge du compte courant depuis Mobile Money.
-  Future<ApiResult<Wallet>> deposit(double amount) {
+  /// Recharge du compte courant via GeniusPay : `POST /api/v1/payments/deposits`
+  /// répond 202 et ne crédite rien. [checkoutUrl] est la page où le client
+  /// choisit son opérateur et paie ; le compte est crédité quand GeniusPay
+  /// confirme au backend, jamais par le retour de cette page.
+  Future<ApiResult<({String reference, String? checkoutUrl})>> deposit(
+    double amount, {
+    required String idempotencyKey,
+  }) {
     return _client.post(
-      '/api/v1/wallets/XOF/deposit',
-      body: {'amount': amount},
-      decode: (json) => Wallet.fromJson((json as Map).cast<String, dynamic>()),
+      '/api/v1/payments/deposits',
+      // APP : GeniusPay renverra vers la page pont du backend, qui rouvre
+      // l'application par kola://app/depot.
+      body: {'currency': 'XOF', 'amount': amount, 'channel': 'APP'},
+      idempotencyKey: idempotencyKey,
+      decode: (json) {
+        final map = (json as Map).cast<String, dynamic>();
+        return (
+          reference: map['reference'] as String,
+          checkoutUrl: map['checkoutUrl'] as String?,
+        );
+      },
     );
   }
 

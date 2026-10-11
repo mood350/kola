@@ -9,7 +9,9 @@ import com.kola.backend.modules.transaction.entity.Transaction;
 import org.springframework.data.domain.Page;
 import org.springframework.data.domain.Pageable;
 import org.springframework.data.jpa.repository.JpaRepository;
+import jakarta.persistence.LockModeType;
 import org.springframework.data.jpa.repository.JpaSpecificationExecutor;
+import org.springframework.data.jpa.repository.Lock;
 import org.springframework.data.jpa.repository.Query;
 import org.springframework.data.repository.query.Param;
 import org.springframework.stereotype.Repository;
@@ -28,6 +30,21 @@ public interface TransactionRepository extends JpaRepository<Transaction, UUID>,
     Optional<Transaction> findByReference(String reference);
 
     Optional<Transaction> findByIdempotencyKey(String idempotencyKey);
+
+    /** Locked: a webhook and the reconciliation job settling the same payment queue here. */
+    @Lock(LockModeType.PESSIMISTIC_WRITE)
+    @Query("select t from Transaction t where t.providerReference = :providerReference")
+    Optional<Transaction> findByProviderReferenceForUpdate(@Param("providerReference") String providerReference);
+
+    Optional<Transaction> findByProviderReference(String providerReference);
+
+    @Lock(LockModeType.PESSIMISTIC_WRITE)
+    @Query("select t from Transaction t where t.id = :id")
+    Optional<Transaction> findByIdForUpdate(@Param("id") UUID id);
+
+    /** Provider deposits still waiting for their verdict, opened before {@code before}. */
+    List<Transaction> findByTypeAndStatusAndCreatedAtBefore(TransactionType type, TransactionStatus status,
+                                                            Instant before);
 
     /**
      * Sum of what the user has already sent out today in one currency: the running total

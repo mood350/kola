@@ -5,6 +5,8 @@ import com.kola.backend.modules.transaction.entity.Transaction;
 import com.kola.backend.modules.transaction.mapper.TransactionMapper;
 import org.springframework.http.MediaType;
 import org.springframework.stereotype.Component;
+import org.springframework.transaction.support.TransactionSynchronization;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
 
 import java.io.IOException;
@@ -27,6 +29,8 @@ import java.util.concurrent.CopyOnWriteArrayList;
 public class TransactionEventBroadcaster {
 
     private static final long TIMEOUT_MS = 30 * 60 * 1000L; // 30 minutes per connection
+    /** Phone, web tab, a spare: beyond that a client is leaking connections, and each one holds a thread's socket. */
+    private static final int MAX_STREAMS_PER_USER = 3;
 
     private final Map<UUID, List<SseEmitter>> emittersByUser = new ConcurrentHashMap<>();
     private final TransactionMapper transactionMapper;
@@ -40,15 +44,35 @@ public class TransactionEventBroadcaster {
         SseEmitter emitter = new SseEmitter(TIMEOUT_MS);
         List<SseEmitter> emitters = emittersByUser.computeIfAbsent(userId, id -> new CopyOnWriteArrayList<>());
         emitters.add(emitter);
+        while (emitters.size() > MAX_STREAMS_PER_USER) {
+            SseEmitter oldest = emitters.remove(0);
+            oldest.complete();
+        }
         emitter.onCompletion(() -> emitters.remove(emitter));
         emitter.onTimeout(() -> emitters.remove(emitter));
         emitter.onError(ex -> emitters.remove(emitter));
         return emitter;
     }
 
-    /** Pushes the transaction to every live subscriber on either side of it. */
+    /**
+     * Pushes the transaction to every live subscriber on either side of it — after the commit when
+     * called inside a transaction, so a client is never shown a movement that then rolls back.
+     */
     public void publish(Transaction tx) {
         TransactionResponse payload = transactionMapper.toResponse(tx);
+        if (TransactionSynchronizationManager.isSynchronizationActive()) {
+            TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+                @Override
+                public void afterCommit() {
+                    deliver(tx, payload);
+                }
+            });
+        } else {
+            deliver(tx, payload);
+        }
+    }
+
+    private void deliver(Transaction tx, TransactionResponse payload) {
         send(tx.getSenderId(), payload);
         if (tx.getRecipientId() != null && !tx.getRecipientId().equals(tx.getSenderId())) {
             send(tx.getRecipientId(), payload);

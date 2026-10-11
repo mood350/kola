@@ -40,8 +40,8 @@ type SessionValue = {
   wallets: Wallet[];
   /** Wallet courant : celui que les écrans d'opération créditent ou débitent. */
   activeWallet: Wallet | null;
-  selectWallet: (id: number) => void;
-  login: (email: string, password: string) => Promise<void>;
+  selectWallet: (id: string) => void;
+  login: (phone: string, pin: string) => Promise<void>;
   logout: () => Promise<void>;
   /** Relit le profil (après modification) — l'en-tête doit refléter le nouveau nom. */
   reloadUser: () => Promise<void>;
@@ -82,18 +82,16 @@ export function useSession() {
    identifiant explicite. */
 const ACTIVE_WALLET_KEY = "kola_web_wallet";
 
-function readStoredWalletId(): number | null {
+function readStoredWalletId(): string | null {
   if (typeof window === "undefined") return null;
-  const raw = window.localStorage.getItem(ACTIVE_WALLET_KEY);
-  const parsed = raw ? Number(raw) : NaN;
-  return Number.isFinite(parsed) ? parsed : null;
+  return window.localStorage.getItem(ACTIVE_WALLET_KEY);
 }
 
 export function SessionProvider({ children }: { children: React.ReactNode }) {
   const [status, setStatus] = useState<Status>("loading");
   const [user, setUser] = useState<CurrentUser | null>(null);
   const [wallets, setWallets] = useState<Wallet[]>([]);
-  const [activeWalletId, setActiveWalletId] = useState<number | null>(null);
+  const [activeWalletId, setActiveWalletId] = useState<string | null>(null);
   const [signedOut, setSignedOut] = useState(false);
   const router = useRouter();
 
@@ -155,14 +153,14 @@ export function SessionProvider({ children }: { children: React.ReactNode }) {
   }, [loadIdentity]);
 
   const login = useCallback(
-    async (email: string, password: string) => {
+    async (phone: string, pin: string) => {
       setSignedOut(false);
       const tokens = await apiFetch<AuthTokens>("/auth/login", {
         method: "POST",
-        body: { email, password },
+        body: { phone, pin },
         anonymous: true,
       });
-      writeTokens(tokens);
+      writeTokens({ accessToken: tokens.accessToken, refreshToken: tokens.refreshToken });
 
       try {
         const { profile, list } = await loadIdentity();
@@ -215,7 +213,7 @@ export function SessionProvider({ children }: { children: React.ReactNode }) {
     if (list) setWallets(list);
   }, []);
 
-  const selectWallet = useCallback((id: number) => {
+  const selectWallet = useCallback((id: string) => {
     setActiveWalletId(id);
     if (typeof window !== "undefined") {
       window.localStorage.setItem(ACTIVE_WALLET_KEY, String(id));

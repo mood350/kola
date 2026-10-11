@@ -71,7 +71,7 @@ class IdempotencyIntegrationTest {
     }
 
     private Transaction transferWithKey(String key) {
-        return transactionService.executeIdempotent(key, () ->
+        return transactionService.executeIdempotent(senderId, key, () ->
                 transactionService.transfer(senderId,
                         new TransferRequest(Currency.XOF, xof("10000"), recipientPhone, "test")));
     }
@@ -102,7 +102,7 @@ class IdempotencyIntegrationTest {
         Transaction replay = transferWithKey("same-intent");
 
         assertThat(replay.getStatus()).isEqualTo(first.getStatus());
-        assertThat(replay.getIdempotencyKey()).isEqualTo("same-intent");
+        assertThat(replay.getIdempotencyKey()).isEqualTo(senderId + ":same-intent");
     }
 
     /** A new intent is a new key, and a genuine second payment must still go through. */
@@ -112,6 +112,22 @@ class IdempotencyIntegrationTest {
         Transaction second = transferWithKey("intent-2");
 
         assertThat(second.getReference()).isNotEqualTo(first.getReference());
+    }
+
+    /** A key belongs to its sender: another user sending the same one makes their own payment. */
+    @Test
+    void theSameKeyFromAnotherUserIsAnotherPayment() {
+        Transaction mine = transferWithKey("shared-key");
+
+        User other = newUser();
+        Wallet otherWallet = walletService.provision(other.getId(), Currency.XOF, WalletType.CURRENT);
+        walletService.credit(otherWallet.getId(), xof("50000"));
+        Transaction theirs = transactionService.executeIdempotent(other.getId(), "shared-key", () ->
+                transactionService.transfer(other.getId(),
+                        new TransferRequest(Currency.XOF, xof("10000"), recipientPhone, "test")));
+
+        assertThat(theirs.getId()).isNotEqualTo(mine.getId());
+        assertThat(theirs.getSenderId()).isEqualTo(other.getId());
     }
 
     /** No key means no replay protection was asked for, and the movement simply runs. */

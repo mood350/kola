@@ -273,6 +273,12 @@ public class AdminConsoleService {
         return user(userId);
     }
 
+    /** Cuts an account off; the rule and the audit line live in {@link AdminUserService}. */
+    public ConsoleUserDetail suspend(CurrentAdmin admin, UUID userId) {
+        adminUserService.suspend(admin, userId);
+        return user(userId);
+    }
+
     // --- savings ------------------------------------------------------------
 
     /** What one customer holds: the savings account (and the part of it that is locked) and the active vaults. */

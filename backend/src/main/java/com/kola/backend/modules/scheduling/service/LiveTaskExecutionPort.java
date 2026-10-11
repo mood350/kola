@@ -90,11 +90,16 @@ public class LiveTaskExecutionPort implements TaskExecutionPort {
      * the rollback puts the money back under lock rather than leaving it loose.
      */
     private void attempt(ScheduledTask task) {
+        String key = idempotencyKeyFor(task);
+        // Paid already (the run that paid crashed before saving the task): releasing the vault again
+        // would unlock a second instalment that no payment consumes.
+        if (transactionService.alreadyExecuted(task.getUserId(), key)) {
+            return;
+        }
         if (task.getType() != ScheduledTaskType.VAULT_DEPOSIT
                 && task.getType() != ScheduledTaskType.SAVINGS_DEPOSIT) {
             fundFromVault(task);
         }
-        String key = idempotencyKeyFor(task);
         switch (task.getType()) {
             case P2P_TRANSFER -> executeP2p(task, key);
             case MERCHANT_PAYMENT -> executeMerchantPayment(task, key);
@@ -124,14 +129,14 @@ public class LiveTaskExecutionPort implements TaskExecutionPort {
     }
 
     private void executeP2p(ScheduledTask task, String key) {
-        transactionService.executeIdempotent(key, () -> transactionService.transfer(
+        transactionService.executeIdempotent(task.getUserId(), key, () -> transactionService.transfer(
                 task.getUserId(), new TransferRequest(task.getCurrency(), task.getAmount(),
                         task.getBeneficiaryReference(), task.getDescription() == null
                                 ? "Virement programmé" : task.getDescription())));
     }
 
     private void executeMerchantPayment(ScheduledTask task, String key) {
-        transactionService.executeIdempotent(key, () -> transactionService.payMerchant(
+        transactionService.executeIdempotent(task.getUserId(), key, () -> transactionService.payMerchant(
                 task.getUserId(), new MerchantPaymentRequest(task.getCurrency(), task.getAmount(),
                         task.getBeneficiaryReference(), "Paiement programmé")));
     }
@@ -149,7 +154,7 @@ public class LiveTaskExecutionPort implements TaskExecutionPort {
     }
 
     private void executeSavingsDeposit(ScheduledTask task, String key) {
-        transactionService.executeIdempotent(key, () -> transactionService.depositToSavings(
+        transactionService.executeIdempotent(task.getUserId(), key, () -> transactionService.depositToSavings(
                 task.getUserId(), task.getCurrency(), task.getAmount()));
     }
 
@@ -157,7 +162,7 @@ public class LiveTaskExecutionPort implements TaskExecutionPort {
         String label = task.getBiller() == null
                 ? "Facture programmée"
                 : "Facture " + task.getBiller().getDisplayName();
-        transactionService.executeIdempotent(key, () -> transactionService.payBill(
+        transactionService.executeIdempotent(task.getUserId(), key, () -> transactionService.payBill(
                 task.getUserId(), new BillPaymentRequest(task.getCurrency(), task.getAmount(),
                         task.getBeneficiaryReference(), label)));
     }

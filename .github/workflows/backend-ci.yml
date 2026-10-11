@@ -27,8 +27,8 @@ jobs:
         distribution: 'temurin'
         cache: 'maven'
 
-    # 3. Compilation et packaging en ignorant le test de contexte de base de données
-    - name: Compiler et packager l'application (JAR)
+    # 3. Compilation, tests (H2 en mémoire, aucune base à démarrer) et packaging
+    - name: Tester et packager l'application (JAR)
       run: |
         cd backend
-        mvn clean package -DskipTests
+        mvn clean verify

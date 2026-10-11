@@ -1,4 +1,4 @@
-import type { ApiErrorBody, AuthTokens } from "@/lib/types";
+import type { ApiErrorBody, AuthResponse, AuthTokens } from "@/lib/types";
 
 /**
  * Client HTTP de l'application web Kola.
@@ -9,7 +9,7 @@ import type { ApiErrorBody, AuthTokens } from "@/lib/types";
  * exception que l'interface sait présenter.
  */
 
-const API_URL = process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:8081/api";
+const API_URL = process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:8081/api/v1";
 
 /* Clés distinctes de celles de la console d'administration (`kola_admin_*`) :
    les deux applications tournent sur `localhost` en développement, où le
@@ -43,14 +43,14 @@ export function readTokens(): AuthTokens | null {
   const access = window.localStorage.getItem(ACCESS_KEY);
   const refresh = window.localStorage.getItem(REFRESH_KEY);
   return access && refresh
-    ? { access_token: access, refresh_token: refresh }
+    ? { accessToken: access, refreshToken: refresh }
     : null;
 }
 
 export function writeTokens(tokens: AuthTokens) {
   if (typeof window === "undefined") return;
-  window.localStorage.setItem(ACCESS_KEY, tokens.access_token);
-  window.localStorage.setItem(REFRESH_KEY, tokens.refresh_token);
+  window.localStorage.setItem(ACCESS_KEY, tokens.accessToken);
+  window.localStorage.setItem(REFRESH_KEY, tokens.refreshToken);
 }
 
 export function clearTokens() {
@@ -81,7 +81,7 @@ export class ApiError extends Error {
     this.name = "ApiError";
     this.status = status;
     this.code = body?.code ?? "UNKNOWN";
-    this.details = body?.details ?? {};
+    this.details = body?.fieldErrors ?? {};
   }
 }
 
@@ -135,11 +135,12 @@ async function refreshTokens(): Promise<RefreshResult> {
 
   let response: Response;
   try {
-    response = await fetch(`${API_URL}/auth/refresh-token`, {
+    response = await fetch(`${API_URL}/auth/refresh`, {
       method: "POST",
-      /* Le refresh token voyage dans l'en-tête Authorization, pas dans le
-         corps : c'est ce que lit `AuthController.refreshToken`. */
-      headers: { Authorization: `Bearer ${current.refresh_token}` },
+      /* Le refresh token voyage dans le corps (`RefreshTokenRequest`) ; il
+         est renouvelé à chaque usage, d'où l'écriture de la nouvelle paire. */
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ refreshToken: current.refreshToken }),
     });
   } catch {
     return { outcome: "unreachable", tokens: null };
@@ -147,7 +148,8 @@ async function refreshTokens(): Promise<RefreshResult> {
 
   if (!response.ok) return { outcome: "rejected", tokens: null };
 
-  const tokens = (await response.json()) as AuthTokens;
+  const { data } = (await response.json()) as { data: AuthResponse };
+  const tokens = { accessToken: data.accessToken, refreshToken: data.refreshToken };
   writeTokens(tokens);
   return { outcome: "renewed", tokens };
 }
@@ -169,6 +171,8 @@ type RequestOptions = {
   /** Coupe l'en-tête d'autorisation — connexion, inscription, mot de passe oublié. */
   anonymous?: boolean;
   signal?: AbortSignal;
+  /** En-têtes en plus — `Idempotency-Key` sur les routes d'argent en /api/v1. */
+  headers?: Record<string, string>;
 };
 
 /**
@@ -183,10 +187,10 @@ export async function apiFetch<T>(
   path: string,
   options: RequestOptions = {}
 ): Promise<T> {
-  const { method = "GET", body, anonymous = false, signal } = options;
+  const { method = "GET", body, anonymous = false, signal, headers: extra } = options;
 
   const send = async (token: string | null) => {
-    const headers: Record<string, string> = {};
+    const headers: Record<string, string> = { ...extra };
     if (body !== undefined) headers["Content-Type"] = "application/json";
     if (token) headers.Authorization = `Bearer ${token}`;
 
@@ -209,7 +213,7 @@ export async function apiFetch<T>(
   };
 
   let response = await send(
-    anonymous ? null : (readTokens()?.access_token ?? null)
+    anonymous ? null : (readTokens()?.accessToken ?? null)
   );
 
   if (response.status === 401 && !anonymous) {
@@ -224,7 +228,7 @@ export async function apiFetch<T>(
       throw new SessionExpiredError();
     }
 
-    response = await send(tokens.access_token);
+    response = await send(tokens.accessToken);
     if (response.status === 401) {
       clearTokens();
       throw new SessionExpiredError();
@@ -261,7 +265,12 @@ export async function apiFetch<T>(
   const contentType = response.headers.get("content-type") ?? "";
   if (!contentType.includes("json")) return text as T;
 
-  return JSON.parse(text) as T;
+  /* Le backend enveloppe chaque succès dans `ApiResponse { success, message,
+     data }` : les écrans ne reçoivent que `data`. */
+  const parsed = JSON.parse(text);
+  return (parsed && typeof parsed === "object" && "success" in parsed
+    ? parsed.data
+    : parsed) as T;
 }
 
 /**

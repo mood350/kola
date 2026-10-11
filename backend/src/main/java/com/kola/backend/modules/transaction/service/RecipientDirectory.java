@@ -1,5 +1,6 @@
 package com.kola.backend.modules.transaction.service;
 
+import com.kola.backend.common.util.AttemptLimiter;
 import com.kola.backend.common.util.PhoneNumbers;
 import com.kola.backend.config.AuthProperties;
 import com.kola.backend.exception.BadRequestException;
@@ -12,13 +13,8 @@ import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Component;
 
 import java.time.Duration;
-import java.time.Instant;
-import java.util.ArrayDeque;
-import java.util.Deque;
-import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
-import java.util.concurrent.ConcurrentHashMap;
 
 /**
  * Answers "whose number is this?" so a sender can confirm before the money moves.
@@ -46,7 +42,7 @@ public class RecipientDirectory {
     private static final int MAX_LOOKUPS_PER_WINDOW = 60;
     private static final Duration WINDOW = Duration.ofHours(1);
 
-    private final Map<UUID, Deque<Instant>> lookups = new ConcurrentHashMap<>();
+    private final AttemptLimiter lookups = new AttemptLimiter(MAX_LOOKUPS_PER_WINDOW, WINDOW);
 
     private final AuthProperties authProperties;
     private final UserService userService;
@@ -92,20 +88,10 @@ public class RecipientDirectory {
     }
 
     private void recordLookup(UUID callerId) {
-        Instant now = Instant.now();
-        Deque<Instant> recent = lookups.computeIfAbsent(callerId, id -> new ArrayDeque<>());
-
-        synchronized (recent) {
-            Instant cutoff = now.minus(WINDOW);
-            while (!recent.isEmpty() && recent.peekFirst().isBefore(cutoff)) {
-                recent.pollFirst();
-            }
-            if (recent.size() >= MAX_LOOKUPS_PER_WINDOW) {
-                log.warn("Recipient lookup rate limit hit by user {}", callerId);
-                throw new TooManyRequestsException(
-                        "Trop de vérifications de numéro. Réessayez dans quelques minutes.");
-            }
-            recent.addLast(now);
+        if (!lookups.tryAcquire(callerId.toString())) {
+            log.warn("Recipient lookup rate limit hit by user {}", callerId);
+            throw new TooManyRequestsException(
+                    "Trop de vérifications de numéro. Réessayez dans quelques minutes.");
         }
     }
 }

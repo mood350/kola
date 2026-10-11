@@ -53,6 +53,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.put;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
 /**
@@ -88,6 +89,8 @@ class AdminConsoleIntegrationTest {
     private AuditLogRepository auditLogRepository;
     @Autowired
     private PasswordEncoder passwordEncoder;
+    @Autowired
+    private com.kola.backend.modules.auth.security.JwtService jwtService;
 
     private UUID customerId;
     private String reference;
@@ -330,6 +333,32 @@ class AdminConsoleIntegrationTest {
         JsonNode profile = objectMapper.readTree(result.getResponse().getContentAsString()).path("profile");
         assertThat(profile.path("locked").asBoolean()).isFalse();
         assertThat(profile.path("status").asString()).isEqualTo(UserStatus.ACTIVE.name());
+    }
+
+    @Test
+    void aSuspensionCutsOffTheCustomersTokenAtOnce() throws Exception {
+        String customerToken = jwtService.generateAccessToken(userRepository.findById(customerId).orElseThrow());
+        mockMvc.perform(get("/api/v1/users/me").header("Authorization", "Bearer " + customerToken))
+                .andExpect(status().isOk());
+
+        mockMvc.perform(post("/api/v1/admin/console/users/" + customerId + "/suspend")
+                        .header("Authorization", "Bearer " + superAdminToken))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.profile.status").value(UserStatus.SUSPENDED.name()));
+
+        mockMvc.perform(get("/api/v1/users/me").header("Authorization", "Bearer " + customerToken))
+                .andExpect(status().isUnauthorized());
+    }
+
+    @Test
+    void aDisabledAdminLosesAccessBeforeTheTokenExpires() throws Exception {
+        AdminAccount analyst = adminAccountRepository.findAll().stream()
+                .filter(a -> a.getEmail().equals("aya@kola.io")).findFirst().orElseThrow();
+        analyst.setEnabled(false);
+        adminAccountRepository.save(analyst);
+
+        mockMvc.perform(get("/api/v1/admin/console/loans").header("Authorization", "Bearer " + creditAnalystToken))
+                .andExpect(status().isUnauthorized());
     }
 
     @Test

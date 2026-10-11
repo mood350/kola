@@ -4,6 +4,7 @@ import com.kola.backend.common.dto.ErrorResponse;
 import com.kola.backend.exception.ApiException;
 import jakarta.servlet.http.HttpServletRequest;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.dao.ConcurrencyFailureException;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.security.access.AccessDeniedException;
@@ -101,6 +102,16 @@ public class GlobalExceptionHandler {
     }
 
     /** Anything unplanned: log it with the stack trace, tell the client nothing useful to an attacker. */
+    /** Two writes raced on one row (a @Version or lock conflict): nothing was saved, the client can retry. */
+    @ExceptionHandler(ConcurrencyFailureException.class)
+    public ResponseEntity<ErrorResponse> handleConcurrency(ConcurrencyFailureException ex,
+                                                           HttpServletRequest request) {
+        log.warn("Concurrent update on {}: {}", request.getRequestURI(), ex.getMessage());
+        return ResponseEntity.status(HttpStatus.CONFLICT)
+                .body(ErrorResponse.of("CONFLICT", "Cette opération est entrée en conflit avec une autre. Réessayez.",
+                        request.getRequestURI()));
+    }
+
     @ExceptionHandler(Exception.class)
     public ResponseEntity<ErrorResponse> handleUnexpected(Exception ex, HttpServletRequest request) {
         log.error("Unhandled exception on {} {}", request.getMethod(), request.getRequestURI(), ex);

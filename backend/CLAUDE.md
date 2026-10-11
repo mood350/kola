@@ -36,7 +36,9 @@ Phone + PIN, no passwords. Implemented across `modules/auth`, `modules/user` and
   The code is stored BCrypt-hashed (a 6-digit code is only a million guesses), burned after 5 wrong
   attempts, and never returned by the API — it travels only through `OtpSender`.
 - **`OtpSender`** (`modules/notification`) is the SMS seam. The only implementation today is
-  `LoggingOtpSender`, which prints the code in the log and must not reach production.
+  `LoggingOtpSender`, which prints the code in the log; it (with `LoggingEmailOtpSender` and
+  `LoggingExternalTransferGateway`) is `@Profile("!prod")`, so the `prod` profile refuses to boot
+  until a real sender exists rather than faking SMS and payouts.
 - **Identifier**: the phone number, normalised to E.164 by `common/util/PhoneNumbers` before it ever
   reaches the database. `90123456`, `+228 90 12 34 56` and `0022890123456` are the same account.
   Normalise at the edge of every new feature that accepts a phone number.
@@ -54,12 +56,23 @@ Phone + PIN, no passwords. Implemented across `modules/auth`, `modules/user` and
   `AuthenticationService.login` calls the manager and translates `LockedException` /
   `DisabledException` / `BadCredentialsException` into the API's error codes.
 - **Tokens**: a short-lived HS256 access JWT (`JwtService`) plus an opaque refresh token stored as a
-  SHA-256 hash and rotated on every use (`RefreshTokenService`). Access tokens are not revocable by
-  design — revocation happens on the refresh token, and a PIN change revokes every one of them.
+  SHA-256 hash and rotated on every use (`RefreshTokenService`). Access tokens are not revoked one by one
+  — revocation happens on the refresh token, and a PIN change revokes every one of them — but the
+  filter refuses any token whose account is no longer `ACTIVE` (see below).
 - Endpoints: `POST /api/v1/auth/{register,login,refresh,logout,logout-all,change-pin}`,
   `GET|PATCH /api/v1/users/me`. Only the first four are public — see `PUBLIC_ENDPOINTS` in `SecurityConfig`.
 - Controllers read the caller with `@AuthenticationPrincipal CurrentUser`; never trust a user id from
   the request body.
+- **A signature is not enough.** `JwtAuthenticationFilter` re-reads the account on every request: a
+  customer must still be `ACTIVE`, an admin still enabled, and the admin's role comes from the
+  database, not the token. `POST /admin/console/users/{id}/suspend` therefore cuts a customer off at
+  once (and revokes their refresh tokens); `TransactionService` refuses any outgoing movement from a
+  non-`ACTIVE` account as well.
+- **Guessing is bounded** with `common/util/AttemptLimiter` (in memory, per node): 10 wrong admin
+  passwords per email / 15 min, 30 wrong PINs per IP / 15 min, 30 OTP requests per IP / hour. Per-IP
+  budgets are generous because mobile carriers put many customers behind one address. The IP is
+  `getRemoteAddr()` only — never `X-Forwarded-For`, which the caller writes; the `prod` profile sets
+  `server.forward-headers-strategy=native` so Tomcat trusts the header from internal proxies only.
 
 ## KYC
 
@@ -173,7 +186,9 @@ the ones a plausible-looking change breaks.
   `(disputeId, adminId)` constraint — the same admin signing twice gets a 409, and the index holds
   even for simultaneous requests. The quota itself is configurable
   (`app.disputes.validations-required`). The reversal executes inside the transaction of the
-  validation that reaches it, and it deliberately does *not* wait for a solvent beneficiary: the
+  validation that reaches it (the dispute row is locked, so two simultaneous signatures cannot both
+  pay out), goes through `TransactionService.reverse` (original → `REVERSED`, a `CHARGEBACK` row,
+  amount **and fee** refunded), and only the sender of a completed transaction may open a dispute. It deliberately does *not* wait for a solvent beneficiary: the
   complainant is refunded in full, recovery is capped at what the beneficiary still holds, and the
   gap is recorded as a shortfall the platform absorbs. Holding the refund until the beneficiary can
   pay would make the victim carry the fraud.
@@ -307,6 +322,19 @@ transaction rollback-only — the loser has to be *outside* it to read back the 
 returns that row, because a client told "conflict" for a payment that did go through cannot tell it
 from one that did not. The scheduler's key is `task:{id}:{occurrence}`: a run retried the next
 morning is the same instalment. REST clients send `Idempotency-Key`; treat it as required.
+**The stored key is `userId:clientKey`** (client part ≤ 80 chars): a bare client key was global, so a
+second user reusing one value was handed the first user's transaction instead of paying.
+`LiveTaskExecutionPort` checks `alreadyExecuted` before releasing the vault, so a replayed occurrence
+does not unlock a second instalment.
+
+**The runner works one task per transaction** (`ScheduledTaskRunner`): ids first, then each task
+re-read under a row lock and re-checked (still `ACTIVE`, still due). One shared transaction meant a
+single exception rolled back the bookkeeping of tasks whose payments had already committed.
+
+**Wallet locking.** Every movement calls `WalletService.lockInOrder(...)` on all wallets it touches
+*before* reading a balance or a KYC total, in id order so A→B and B→A cannot deadlock. The lock is a
+`refresh(PESSIMISTIC_WRITE)`, preceded by a flush — a locking query hands back the stale managed copy.
+`ConcurrentTransferTest` pins it. A lost optimistic race surfaces as 409 `CONFLICT`, not 500.
 
 **Editing.** `PATCH /api/v1/scheduling/tasks/{id}` and `PATCH /api/v1/vaults/{id}` change a
 schedule or a savings goal in place; **an absent field is left alone**. Because null therefore means
@@ -333,6 +361,36 @@ Canal+ card number means nothing once the biller becomes Togocom.
 **Do not mark the key column `updatable = false`.** It is stamped just after the movement saves its
 row, so Hibernate must include it in that UPDATE — non-updatable silently dropped the stamp and
 every retry paid again.
+
+## Mobile Money cash-in (GeniusPay)
+
+`modules/payment`: `POST /api/v1/payments/deposits` answers **202** with GeniusPay's hosted checkout
+link and credits nothing; `POST /api/v1/webhooks/geniuspay` (public) and `DepositService.reconcilePending`
+(every 2 min) settle it. Keys in `app.geniuspay.*` (env `GENIUSPAY_API_KEY`, `_API_SECRET`,
+`_WEBHOOK_SECRET`); without them the route answers 503. Five rules:
+
+1. **Ledger row before the provider call** (`openProviderCashIn`, PENDING). The reverse order loses
+   a payment if the process dies after the customer paid.
+2. **The provider call is outside any DB transaction** — `DepositService` is deliberately not
+   `@Transactional`; holding a connection across an HTTP round trip drains the pool.
+3. **The webhook is a signal, not a verdict.** After the HMAC check (`hex(HMAC-SHA256(ts + "." + raw
+   body))`, 5-min window, raw `String` body — re-serialising breaks the signature), the payment is
+   re-read with `GET /payments/{ref}` and only that answer settles. A signed body claiming 900 000
+   credits nothing the API does not confirm.
+4. **Settlement is idempotent**: row lock on `provider_reference` + PENDING guard, so a webhook
+   redelivery and the job racing credit once. A paid amount or currency that differs from the
+   opened row is **not credited** and stays PENDING with an ERROR log — a human decides.
+5. **The job never concludes from silence**: only `completed` credits and only
+   `failed`/`expired`/`cancelled` fail. A row that never got a provider reference is failed after 1 h.
+
+**Return to the app**: GeniusPay only takes web return URLs, so a deposit sent with `channel=APP`
+returns to `GET /api/v1/payments/retour-app` (public HTML, needs `app.geniuspay.public-base-url`),
+which hands over to `kola://app/depot?statut=…`. `statut` is reduced to two fixed values before it
+reaches the page, and the page proves nothing — only the API verdict credits.
+
+GeniusPay's fees are Kola's cost: the customer is credited the full amount. **Withdrawals are not
+on GeniusPay**: its payout API is a closed beta, so `ExternalTransferGateway` is still the logging
+stub. `GeniusPayDepositTest` pins rules 3 and 4.
 
 ## Confirming a recipient
 
@@ -365,7 +423,7 @@ name resolved today would rewrite what the user remembers confirming.
 - **Boot 4 ships Jackson 3**: the autoconfigured `ObjectMapper` bean is `tools.jackson.databind.ObjectMapper`. Jackson 2 (`com.fasterxml.jackson.databind`) is on the classpath only as a jjwt transitive dependency and has no bean — injecting it fails at startup. Annotations (`@JsonInclude`, ...) still come from `com.fasterxml.jackson.annotation`.
 - **Boot 4 moved the test autoconfigurations**: `@AutoConfigureMockMvc` is `org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc`, not `...boot.test.autoconfigure.web.servlet`.
 - Persistence: Spring Data JPA + PostgreSQL; every entity extends `common/audit/BaseEntity` (UUID id, created/updated timestamps, `@Version`). `application.properties` is **gitignored** — copy `application.properties.example` and fill it in. Tests run against H2 via `src/test/resources/application-test.properties` and `@ActiveProfiles("test")`, so no local database is needed.
-- Security: Spring Security + `thymeleaf-extras-springsecurity6`. Server-rendered Thymeleaf views coexist with the REST API — the admin back-office (spec §4.5) is the likely consumer of the Thymeleaf side.
+- Security: Spring Security. Thymeleaf renders e-mails only; the back-office is the React console.
 - API docs: springdoc-openapi (`springdoc-openapi-starter-webmvc-ui`) → Swagger UI at `/swagger-ui.html` once controllers exist.
 - Lombok is an optional dependency wired explicitly into `annotationProcessorPaths` for both `default-compile` and `default-testCompile`; if you add another annotation processor (MapStruct, etc.) it must be added to *both* executions or compilation breaks.
 
@@ -380,7 +438,7 @@ modules/<module>/{entity,dto,mapper,repository,service,controller}
 `modules/auth` additionally has a `security/` package (JWT issuing/parsing, the servlet filter, the
 `CurrentUser` principal, the PIN policy) — framework plumbing that is neither a service nor a controller.
 
-Modules: `auth`, `user`, `kyc`, `wallet`, `transaction`, `vault`, `scheduling`, `credit`, `scoring`, `notification`, `audit`, `dispute`, `assistant`, `qr`, `admin`.
+Modules: `auth`, `user`, `kyc`, `wallet`, `transaction`, `vault`, `scheduling`, `credit`, `scoring`, `notification`, `audit`, `dispute`, `assistant`, `qr`, `admin`, `payment`.
 
 Everything cross-cutting stays **outside** `modules`:
 

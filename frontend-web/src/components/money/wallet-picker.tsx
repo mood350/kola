@@ -25,7 +25,7 @@ export function WalletPicker({
   /** Notifie l'écran d'un changement de compte — une liste paginée doit
       revenir à sa première page, sans quoi elle afficherait une page 4 qui
       n'existe pas sur le nouveau compte. */
-  onWalletChange?: (walletId: number) => void;
+  onWalletChange?: (walletId: string) => void;
 }) {
   const { wallets, activeWallet, selectWallet } = useSession();
 
@@ -54,7 +54,7 @@ export function WalletPicker({
         id="wallet"
         value={activeWallet.id}
         onChange={(event) => {
-          const id = Number(event.target.value);
+          const id = event.target.value;
           selectWallet(id);
           onWalletChange?.(id);
         }}

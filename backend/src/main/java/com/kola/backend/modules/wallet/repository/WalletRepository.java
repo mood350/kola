@@ -4,11 +4,8 @@ import com.kola.backend.common.enums.Currency;
 import com.kola.backend.common.enums.WalletType;
 import com.kola.backend.modules.wallet.dto.WalletAggregate;
 import com.kola.backend.modules.wallet.entity.Wallet;
-import jakarta.persistence.LockModeType;
 import org.springframework.data.jpa.repository.JpaRepository;
-import org.springframework.data.jpa.repository.Lock;
 import org.springframework.data.jpa.repository.Query;
-import org.springframework.data.repository.query.Param;
 import org.springframework.stereotype.Repository;
 
 import java.util.List;
@@ -25,14 +22,6 @@ public interface WalletRepository extends JpaRepository<Wallet, UUID> {
     boolean existsByOwnerIdAndCurrencyAndType(UUID ownerId, Currency currency, WalletType type);
 
     List<Wallet> findByOwnerIdAndType(UUID ownerId, WalletType type);
-
-    /**
-     * Row-locking read for money moves: two concurrent debits on the same wallet queue
-     * on the database instead of both reading the pre-debit balance.
-     */
-    @Lock(LockModeType.PESSIMISTIC_WRITE)
-    @Query("select w from Wallet w where w.id = :id")
-    Optional<Wallet> findByIdForUpdate(@Param("id") UUID id);
 
     /**
      * Wallet count and total available/locked balance, one row per currency

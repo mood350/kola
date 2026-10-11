@@ -4,12 +4,14 @@ import com.kola.backend.common.enums.Currency;
 import com.kola.backend.common.enums.Role;
 import com.kola.backend.common.enums.TransactionStatus;
 import com.kola.backend.common.enums.TransactionType;
+import com.kola.backend.common.enums.UserStatus;
 import com.kola.backend.common.enums.WalletType;
 import com.kola.backend.common.util.PhoneNumbers;
 import com.kola.backend.common.util.Tokens;
 import com.kola.backend.config.AuthProperties;
 import com.kola.backend.exception.BadRequestException;
 import com.kola.backend.exception.ConflictException;
+import com.kola.backend.exception.ForbiddenException;
 import com.kola.backend.exception.ResourceNotFoundException;
 import com.kola.backend.modules.transaction.dto.BillPaymentRequest;
 import com.kola.backend.modules.transaction.dto.CashOutRequest;
@@ -41,9 +43,11 @@ import org.springframework.transaction.support.TransactionTemplate;
 import java.math.BigDecimal;
 import java.time.Instant;
 import java.util.List;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.function.Supplier;
 import java.util.UUID;
+import java.util.stream.Stream;
 
 /**
  * Runs the outgoing money movements of KOLA.md 4.1 — P2P transfer, merchant payment,
@@ -71,6 +75,9 @@ public class TransactionService {
     private final TransactionEventBroadcaster eventBroadcaster;
     private final RecipientDirectory recipientDirectory;
     private final TransactionTemplate requiresNewTransaction;
+
+    /** The key column holds 120 characters; the caller's id and a separator take 37 of them. */
+    private static final int MAX_CLIENT_KEY_LENGTH = 80;
 
     // --- Fee preview ---------------------------------------------------
 
@@ -113,16 +120,129 @@ public class TransactionService {
                 .description("Cash-in"));
     }
 
+    // --- Cash-in through a payment provider ------------------------------
+
+    /**
+     * Opens the ledger row of a provider-paid cash-in, before the provider is called: a crash after
+     * the customer paid then leaves a visible PENDING row to settle, not money with no trace here.
+     * Nothing is credited yet — that waits for the provider's confirmation in {@link #settleProviderCashIn}.
+     */
+    @Transactional
+    public Transaction openProviderCashIn(UUID ownerId, Currency currency, BigDecimal amount, String provider) {
+        User owner = userService.getById(ownerId);
+        // Checked now, while "raise your KYC level" is still an answer: once the customer has paid,
+        // the money is theirs and is credited whatever the ceiling says.
+        kycLimitPolicy.checkResultingBalance(owner.getKycTier(), heldIn(ownerId, currency), amount);
+        Wallet wallet = walletService.getWallet(ownerId, currency);
+
+        Transaction tx = Transaction.builder()
+                .reference(newReference())
+                .type(TransactionType.CASH_IN)
+                .currency(currency)
+                .amount(amount)
+                .fee(BigDecimal.ZERO)
+                .recipientId(ownerId)
+                .destinationWalletId(wallet.getId())
+                .counterparty(provider)
+                .description("Dépôt Mobile Money")
+                .build();
+        tx.setStatus(TransactionStatus.PENDING);
+        return transactionRepository.save(tx);
+    }
+
+    /**
+     * Stores the provider's payment on the row. When two retries of the same request both reached
+     * the provider, the first link stored wins and is handed to both; the other payment is never
+     * shown to anyone and expires unpaid.
+     */
+    @Transactional
+    public Transaction attachProviderPayment(UUID transactionId, String providerReference, String paymentUrl) {
+        Transaction tx = transactionRepository.findByIdForUpdate(transactionId)
+                .orElseThrow(() -> new ResourceNotFoundException("Transaction not found: " + transactionId));
+        if (tx.getProviderReference() == null) {
+            tx.setProviderReference(providerReference);
+            tx.setPaymentUrl(paymentUrl);
+        }
+        return tx;
+    }
+
+    /** Closes a provider cash-in that never got paid. Guarded by status, so a replay changes nothing. */
+    @Transactional
+    public void failProviderCashIn(UUID transactionId, String reason) {
+        transactionRepository.findByIdForUpdate(transactionId)
+                .filter(tx -> tx.getStatus() == TransactionStatus.PENDING)
+                .ifPresent(tx -> {
+                    tx.setStatus(TransactionStatus.FAILED);
+                    tx.setFailureReason(reason);
+                    eventBroadcaster.publish(tx);
+                });
+    }
+
+    /**
+     * Credits a provider cash-in the provider has confirmed as paid — once. The row is locked, so a
+     * webhook and the reconciliation job arriving together queue; whoever comes second finds it no
+     * longer PENDING and does nothing.
+     *
+     * <p>The paid amount and currency must match what was opened. A mismatch is not credited either
+     * way: it stays PENDING and is logged for a human, because guessing which figure is right is
+     * how money gets created or lost.
+     *
+     * @return true when this call credited the wallet
+     */
+    @Transactional
+    public boolean settleProviderCashIn(String providerReference, BigDecimal paidAmount, String paidCurrency) {
+        Optional<Transaction> found = transactionRepository.findByProviderReferenceForUpdate(providerReference);
+        if (found.isEmpty() || found.get().getStatus() != TransactionStatus.PENDING) {
+            return false;
+        }
+        Transaction tx = found.get();
+        if (paidAmount == null || paidAmount.compareTo(tx.getAmount()) != 0
+                || !tx.getCurrency().name().equalsIgnoreCase(paidCurrency)) {
+            log.error("Provider payment {} does not match {}: paid {} {}, expected {} {} — left PENDING",
+                    providerReference, tx.getReference(), paidAmount, paidCurrency, tx.getAmount(), tx.getCurrency());
+            return false;
+        }
+
+        walletService.credit(tx.getDestinationWalletId(), tx.getAmount());
+        tx.setStatus(TransactionStatus.COMPLETED);
+        tx.setCompletedAt(Instant.now());
+        eventBroadcaster.publish(tx);
+        log.info("Provider cash-in {} settled ({} {})", tx.getReference(), tx.getAmount(), tx.getCurrency());
+        return true;
+    }
+
+    @Transactional(readOnly = true)
+    public Optional<Transaction> findByProviderReference(String providerReference) {
+        return transactionRepository.findByProviderReference(providerReference);
+    }
+
+    /** Provider cash-ins still PENDING that were opened before {@code before}, for the reconciliation job. */
+    @Transactional(readOnly = true)
+    public List<Transaction> pendingProviderCashIns(Instant before) {
+        return transactionRepository.findByTypeAndStatusAndCreatedAtBefore(
+                TransactionType.CASH_IN, TransactionStatus.PENDING, before);
+    }
+
     // --- P2P transfer -------------------------------------------------
 
     @Transactional
     public Transaction transfer(UUID senderId, TransferRequest request) {
-        User sender = userService.getById(senderId);
+        User sender = activeUser(senderId);
         Currency currency = request.currency();
         BigDecimal amount = request.amount();
         String recipientPhone = normalize(request.recipientPhone());
 
         Wallet source = walletService.getWallet(senderId, currency);
+        Optional<User> recipient = userService.findByPhone(recipientPhone);
+        if (recipient.isPresent() && recipient.get().getId().equals(senderId)) {
+            throw new BadRequestException("You cannot transfer to yourself");
+        }
+        Optional<Wallet> destination = recipient.map(r -> walletInCurrency(r.getId(), currency,
+                "Recipient has no " + currency + " wallet"));
+        // Locked before the limit check: two parallel sends queue here, so the second one counts
+        // the first against the daily ceiling instead of both slipping under it.
+        walletService.lockInOrder(source.getId(), destination.map(Wallet::getId).orElse(source.getId()));
+
         BigDecimal fee = feeCalculator.feeFor(
                 TransactionType.P2P_TRANSFER, amount, currency, sender.getKycTier());
         kycLimitPolicy.checkSendLimits(senderId, sender.getKycTier(), currency, amount);
@@ -139,20 +259,15 @@ public class TransactionService {
                 .counterparty(recipientPhone)
                 .description(request.description());
 
-        Optional<User> recipient = userService.findByPhone(recipientPhone);
         if (recipient.isPresent()) {
             User r = recipient.get();
-            if (r.getId().equals(senderId)) {
-                throw new BadRequestException("You cannot transfer to yourself");
-            }
             // Stamped now, not resolved at read time: the history must keep naming who was paid
             // even after that person renames their account.
             trace.counterpartyName(recipientDirectory.displayName(r));
-            Wallet destination = walletInCurrency(r.getId(), currency,
-                    "Recipient has no " + currency + " wallet");
+            UUID destinationId = destination.orElseThrow().getId();
             walletService.debit(source.getId(), amount.add(fee));
-            walletService.credit(destination.getId(), amount);
-            trace.recipientId(r.getId()).destinationWalletId(destination.getId());
+            walletService.credit(destinationId, amount);
+            trace.recipientId(r.getId()).destinationWalletId(destinationId);
         } else {
             // Unknown number -> pay it out through Mobile Money.
             walletService.debit(source.getId(), amount.add(fee));
@@ -165,7 +280,7 @@ public class TransactionService {
 
     @Transactional
     public Transaction payMerchant(UUID payerId, MerchantPaymentRequest request) {
-        User payer = userService.getById(payerId);
+        User payer = activeUser(payerId);
         Currency currency = request.currency();
         BigDecimal amount = request.amount();
 
@@ -180,6 +295,7 @@ public class TransactionService {
         Wallet source = walletService.getWallet(payerId, currency);
         Wallet destination = walletInCurrency(merchant.getId(), currency,
                 "Merchant has no " + currency + " wallet");
+        walletService.lockInOrder(source.getId(), destination.getId());
         BigDecimal fee = feeCalculator.feeFor(
                 TransactionType.MERCHANT_PAYMENT, amount, currency, payer.getKycTier());
         kycLimitPolicy.checkSendLimits(payerId, payer.getKycTier(), currency, amount);
@@ -205,12 +321,13 @@ public class TransactionService {
 
     @Transactional
     public Transaction cashOut(UUID userId, CashOutRequest request) {
-        User user = userService.getById(userId);
+        User user = activeUser(userId);
         Currency currency = request.currency();
         BigDecimal amount = request.amount();
         String phone = normalize(request.phoneNumber());
 
         Wallet source = walletService.getWallet(userId, currency);
+        walletService.lockInOrder(source.getId());
         BigDecimal fee = feeCalculator.feeFor(
                 TransactionType.CASH_OUT, amount, currency, user.getKycTier());
         kycLimitPolicy.checkSendLimits(userId, user.getKycTier(), currency, amount);
@@ -235,11 +352,12 @@ public class TransactionService {
 
     @Transactional
     public Transaction payBill(UUID payerId, BillPaymentRequest request) {
-        User payer = userService.getById(payerId);
+        User payer = activeUser(payerId);
         Currency currency = request.currency();
         BigDecimal amount = request.amount();
 
         Wallet source = walletService.getWallet(payerId, currency);
+        walletService.lockInOrder(source.getId());
         BigDecimal fee = feeCalculator.feeFor(
                 TransactionType.BILL_PAYMENT, amount, currency, payer.getKycTier());
         kycLimitPolicy.checkSendLimits(payerId, payer.getKycTier(), currency, amount);
@@ -263,26 +381,35 @@ public class TransactionService {
     // --- Traces for movements owned by other modules ------------
 
     /**
-     * Records a completed {@code VAULT_DEPOSIT} / {@code VAULT_WITHDRAWAL} trace. The vault
-     * module has already moved the money through {@link WalletService}; this only writes the
-     * history row so vault activity shows up in the user's transaction list (KOLA.md 4.2).
+     * Records the trace of a movement another module already made through {@link WalletService}:
+     * a vault deposit or withdrawal (KOLA.md 4.2), a loan disbursement or repayment (4.3).
+     *
+     * <p>The wallet sits on the side the money actually moved. A repayment leaves the wallet for
+     * Kola, so it has a source and no recipient; recording it as arriving made scoring count every
+     * repayment as income.
      */
     @Transactional
     public Transaction recordVaultMovement(TransactionType type, UUID ownerId, UUID walletId,
-                                           Currency currency, BigDecimal amount, String vaultName) {
-        boolean deposit = type == TransactionType.VAULT_DEPOSIT;
+                                           Currency currency, BigDecimal amount, String label) {
+        boolean leavesWallet = type == TransactionType.VAULT_DEPOSIT || type == TransactionType.LOAN_REPAYMENT;
         return complete(Transaction.builder()
                 .reference(newReference())
                 .type(type)
                 .currency(currency)
                 .amount(amount)
                 .fee(BigDecimal.ZERO)
-                .senderId(ownerId)
-                .recipientId(ownerId)
-                .sourceWalletId(deposit ? walletId : null)
-                .destinationWalletId(deposit ? null : walletId)
-                .counterparty(vaultName)
-                .description(deposit ? "Vault deposit" : "Vault withdrawal"));
+                .senderId(type == TransactionType.LOAN_DISBURSEMENT ? null : ownerId)
+                .recipientId(type == TransactionType.LOAN_REPAYMENT ? null : ownerId)
+                .sourceWalletId(leavesWallet ? walletId : null)
+                .destinationWalletId(leavesWallet ? null : walletId)
+                .counterparty(label)
+                .description(switch (type) {
+                    case VAULT_DEPOSIT -> "Vault deposit";
+                    case VAULT_WITHDRAWAL -> "Vault withdrawal";
+                    case LOAN_DISBURSEMENT -> "Loan disbursement";
+                    case LOAN_REPAYMENT -> "Loan repayment";
+                    default -> label;
+                }));
     }
 
     /** Everything the user holds in one currency, spendable and locked alike. */
@@ -312,11 +439,19 @@ public class TransactionService {
      * a retrying client needs: the payment did happen, once.
      *
      * <p>A null or blank key means no replay protection was asked for, and simply runs.
+     *
+     * <p>The key is stored prefixed with the caller's id. Kept global, a key another user had
+     * already sent returned that user's transaction and silently skipped this payment.
      */
-    public Transaction executeIdempotent(String key, Supplier<Transaction> movement) {
-        if (key == null || key.isBlank()) {
+    public Transaction executeIdempotent(UUID userId, String clientKey, Supplier<Transaction> movement) {
+        if (clientKey == null || clientKey.isBlank()) {
             return movement.get();
         }
+        if (clientKey.length() > MAX_CLIENT_KEY_LENGTH) {
+            throw new BadRequestException(
+                    "Idempotency-Key must be at most " + MAX_CLIENT_KEY_LENGTH + " characters");
+        }
+        String key = scopedKey(userId, clientKey);
 
         Optional<Transaction> alreadyDone = findByKey(key);
         if (alreadyDone.isPresent()) {
@@ -334,6 +469,15 @@ public class TransactionService {
         } catch (DataIntegrityViolationException ex) {
             return findByKey(key).orElseThrow(() -> ex);
         }
+    }
+
+    /** Whether this caller's key already produced a movement, so a retry can skip its side effects. */
+    public boolean alreadyExecuted(UUID userId, String clientKey) {
+        return findByKey(scopedKey(userId, clientKey)).isPresent();
+    }
+
+    private static String scopedKey(UUID userId, String clientKey) {
+        return userId + ":" + clientKey;
     }
 
     private Optional<Transaction> findByKey(String key) {
@@ -359,9 +503,11 @@ public class TransactionService {
      */
     @Transactional
     public Transaction depositToSavings(UUID userId, Currency currency, BigDecimal amount) {
+        activeUser(userId);
         Wallet current = walletService.getWallet(userId, currency);
         Wallet savings = walletService.getWallet(userId, currency, WalletType.SAVINGS);
 
+        walletService.lockInOrder(current.getId(), savings.getId());
         walletService.debit(current.getId(), amount);
         walletService.credit(savings.getId(), amount);
 
@@ -389,9 +535,11 @@ public class TransactionService {
      */
     @Transactional
     public Transaction withdrawFromSavings(UUID userId, Currency currency, BigDecimal amount) {
+        activeUser(userId);
         Wallet savings = walletService.getWallet(userId, currency, WalletType.SAVINGS);
         Wallet current = walletService.getWallet(userId, currency);
 
+        walletService.lockInOrder(current.getId(), savings.getId());
         walletService.debit(savings.getId(), amount);
         walletService.credit(current.getId(), amount);
 
@@ -495,24 +643,25 @@ public class TransactionService {
                 .orElseThrow(() -> new ResourceNotFoundException("Transaction not found: " + reference));
     }
 
+    /** What a reversal did: the counter-entry, and what could not be taken back from the beneficiary. */
+    public record Reversal(Transaction chargeback, BigDecimal shortfall) {
+    }
+
     /**
      * Undoes a completed movement and writes the counter-entry (KOLA.md 4.5).
      *
-     * <p>The payer is made whole for what they actually parted with — amount <em>and</em> fee —
-     * while the beneficiary gives back only the amount they received: the commission was Kola's,
-     * so Kola is what absorbs it. Reversing is deliberately not free for the platform.
+     * <p>The payer is made whole for what they actually parted with — amount <em>and</em> fee. The
+     * beneficiary gives back what they still hold, up to the amount they received; what they already
+     * spent is the shortfall, absorbed by the platform. Holding the refund until the beneficiary is
+     * solvent again would make the victim carry the fraud.
      *
      * <p>Two rows come out of it: the original flips to {@code REVERSED} and a new
      * {@code CHARGEBACK} trace records the money going the other way. Editing the original alone
      * would erase the fact that it ever completed, and the customer's history would lose a movement
      * that really happened.
-     *
-     * <p>When the beneficiary has already spent the money the debit fails and the whole reversal
-     * rolls back — deliberately. Handing the payer money that was never recovered is a decision for
-     * a human, not a side effect of clicking "valider".
      */
     @Transactional
-    public Transaction reverse(Transaction original, String description) {
+    public Reversal reverse(Transaction original, String description) {
         if (original.getStatus() != TransactionStatus.COMPLETED) {
             throw new ConflictException("Only a completed transaction can be reversed; this one is "
                     + original.getStatus().name().toLowerCase());
@@ -521,29 +670,39 @@ public class TransactionService {
             throw new ConflictException("A chargeback cannot itself be charged back");
         }
 
-        if (original.getDestinationWalletId() != null) {
-            walletService.debit(original.getDestinationWalletId(), original.getAmount());
+        UUID beneficiaryWallet = original.getDestinationWalletId();
+        UUID payerWallet = original.getSourceWalletId();
+        walletService.lockInOrder(Stream.of(beneficiaryWallet, payerWallet)
+                .filter(Objects::nonNull).toArray(UUID[]::new));
+
+        BigDecimal recovered = BigDecimal.ZERO;
+        if (beneficiaryWallet != null) {
+            recovered = walletService.getById(beneficiaryWallet).getAvailableBalance().min(original.getAmount());
+            if (recovered.signum() > 0) {
+                walletService.debit(beneficiaryWallet, recovered);
+            }
         }
-        if (original.getSourceWalletId() != null) {
-            walletService.credit(original.getSourceWalletId(), original.getTotalDebited());
+        if (payerWallet != null) {
+            walletService.credit(payerWallet, original.getTotalDebited());
         }
 
         original.setStatus(TransactionStatus.REVERSED);
         transactionRepository.save(original);
 
         // Sides swapped: the money travels back the way it came.
-        return complete(Transaction.builder()
+        Transaction chargeback = complete(Transaction.builder()
                 .reference(newReference())
                 .type(TransactionType.CHARGEBACK)
                 .currency(original.getCurrency())
                 .amount(original.getTotalDebited())
                 .fee(BigDecimal.ZERO)
                 .senderId(original.getRecipientId())
-                .sourceWalletId(original.getDestinationWalletId())
+                .sourceWalletId(beneficiaryWallet)
                 .recipientId(original.getSenderId())
-                .destinationWalletId(original.getSourceWalletId())
+                .destinationWalletId(payerWallet)
                 .counterparty(original.getReference())
                 .description(description));
+        return new Reversal(chargeback, original.getAmount().subtract(recovered));
     }
 
     // --- Admin aggregates (KOLA.md 4.5) --------------------------
@@ -573,6 +732,16 @@ public class TransactionService {
         Transaction saved = transactionRepository.save(tx);
         eventBroadcaster.publish(saved);
         return saved;
+    }
+
+    /** A suspended or closed account moves no money, whether the request comes from the app or a schedule. */
+    private User activeUser(UUID userId) {
+        User user = userService.getById(userId);
+        if (user.getStatus() != UserStatus.ACTIVE) {
+            throw new ForbiddenException("This account is " + user.getStatus().name().toLowerCase()
+                    + "; no money can leave it");
+        }
+        return user;
     }
 
     private Wallet walletInCurrency(UUID ownerId, Currency currency, String messageIfMissing) {

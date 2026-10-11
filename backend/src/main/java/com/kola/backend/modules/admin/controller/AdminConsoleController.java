@@ -95,6 +95,13 @@ public class AdminConsoleController {
         return consoleService.unblock(admin, id);
     }
 
+    @PostMapping("/users/{id}/suspend")
+    @PreAuthorize("hasAuthority('MODULE_USERS')")
+    @Operation(summary = "Suspendre un compte : jetons coupés, aucun mouvement sortant")
+    public ConsoleUserDetail suspend(@AuthenticationPrincipal CurrentAdmin admin, @PathVariable UUID id) {
+        return consoleService.suspend(admin, id);
+    }
+
     @GetMapping("/savings")
     @PreAuthorize("hasAuthority('MODULE_USERS')")
     @Operation(summary = "Épargnants (compte épargne ou coffre), du plus gros au plus petit ; recherche par nom ou téléphone")

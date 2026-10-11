@@ -135,12 +135,19 @@ public class ScoringDataCollector {
                 && tx.getAmount().compareTo(properties.getMaterialityThreshold()) >= 0;
     }
 
-    /** Money entering from outside. A move between the user's own wallets is not an inflow. */
+    /**
+     * Money entering from outside: a cash-in, or a payment received. Vault movements, a loan paid
+     * in, a repayment and a chargeback all name the user as recipient too, yet none of them is
+     * income — counting the loan itself as income let borrowing raise the score.
+     */
     private boolean isIncoming(Transaction tx, UUID userId, Set<UUID> ownWalletIds) {
         if (isInternalMove(tx, ownWalletIds)) {
             return false;
         }
-        return userId.equals(tx.getRecipientId()) || tx.getType() == TransactionType.CASH_IN;
+        return tx.getType() == TransactionType.CASH_IN
+                || (userId.equals(tx.getRecipientId())
+                && (tx.getType() == TransactionType.P2P_TRANSFER
+                || tx.getType() == TransactionType.MERCHANT_PAYMENT));
     }
 
     private boolean isOutgoing(Transaction tx, UUID userId, Set<UUID> ownWalletIds) {

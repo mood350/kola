@@ -75,6 +75,7 @@ export const TRANSACTION_TYPE_TONE: Record<TransactionType, Tone> = {
 
 export const TRANSACTION_STATUS_LABEL: Record<TransactionStatus, string> = {
   PENDING: "En attente",
+  COMPLETED: "Réussie",
   SUCCESS: "Réussie",
   FAILED: "Échouée",
   CANCELLED: "Annulée",
@@ -83,6 +84,7 @@ export const TRANSACTION_STATUS_LABEL: Record<TransactionStatus, string> = {
 
 export const TRANSACTION_STATUS_TONE: Record<TransactionStatus, Tone> = {
   PENDING: "warning",
+  COMPLETED: "positive",
   SUCCESS: "positive",
   FAILED: "danger",
   CANCELLED: "neutral",

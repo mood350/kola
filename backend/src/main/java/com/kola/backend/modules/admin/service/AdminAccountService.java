@@ -1,10 +1,12 @@
 package com.kola.backend.modules.admin.service;
 
+import com.kola.backend.common.util.AttemptLimiter;
 import com.kola.backend.config.AuthProperties;
 import com.kola.backend.common.util.RelativeTime;
 import com.kola.backend.exception.AccountLockedException;
 import com.kola.backend.exception.BadRequestException;
 import com.kola.backend.exception.ResourceNotFoundException;
+import com.kola.backend.exception.TooManyRequestsException;
 import com.kola.backend.exception.UnauthorizedException;
 import com.kola.backend.modules.admin.dto.AdminAccountResponse;
 import com.kola.backend.modules.admin.dto.AdminIdentity;
@@ -25,7 +27,10 @@ import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.time.Instant;
+import java.time.Duration;
 import java.util.List;
+import java.util.Locale;
+import java.util.Optional;
 import java.util.UUID;
 
 /**
@@ -47,13 +52,18 @@ public class AdminAccountService {
     private final JwtService jwtService;
     private final AuditService auditService;
     private final AuthProperties authProperties;
+    /** Wrong passwords per email: these accounts reach every customer, so guessing must stay slow. */
+    private final AttemptLimiter failedLogins = new AttemptLimiter(10, Duration.ofMinutes(15));
 
     // --- sign-in ----------------------------------------------------------
 
     @Transactional
     public AdminLoginResponse login(AdminLoginRequest request) {
-        AdminAccount admin = adminAccountRepository.findByEmailIgnoreCase(request.email().trim())
-                .orElse(null);
+        String email = request.email().trim().toLowerCase(Locale.ROOT);
+        if (failedLogins.exhausted(email)) {
+            throw new TooManyRequestsException("Trop de tentatives de connexion. Réessayez dans 15 minutes.");
+        }
+        AdminAccount admin = adminAccountRepository.findByEmailIgnoreCase(email).orElse(null);
 
         // Hash even when the account does not exist, so a missing email and a wrong password take
         // the same time to answer. Otherwise the endpoint tells anyone which addresses are staff.
@@ -64,6 +74,7 @@ public class AdminAccountService {
         }
 
         if (admin == null || !matches) {
+            failedLogins.record(email);
             throw new UnauthorizedException("INVALID_CREDENTIALS", "Email ou mot de passe incorrect");
         }
         if (!admin.isEnabled()) {
@@ -79,6 +90,17 @@ public class AdminAccountService {
 
         log.info("Admin {} signed in ({})", admin.getEmail(), admin.getRole());
         return new AdminLoginResponse(jwtService.generateAdminToken(admin), toIdentity(admin));
+    }
+
+    /**
+     * The principal for a request, read from the database rather than the token: a disabled or
+     * re-roled admin must lose those rights now, not when an 8-hour token runs out.
+     */
+    @Transactional(readOnly = true)
+    public Optional<CurrentAdmin> currentPrincipal(UUID adminId) {
+        return adminAccountRepository.findById(adminId)
+                .filter(AdminAccount::isEnabled)
+                .map(AdminAccountService::toPrincipal);
     }
 
     @Transactional(readOnly = true)

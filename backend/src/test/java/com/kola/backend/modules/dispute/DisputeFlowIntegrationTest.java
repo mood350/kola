@@ -251,8 +251,6 @@ class DisputeFlowIntegrationTest {
         openDispute();
         proposeChargeback();
 
-        BigDecimal victimBefore = walletService.getById(victimWallet.getId()).getAvailableBalance();
-
         mockMvc.perform(post("/api/v1/admin/disputes/" + reference + "/validate")
                         .header("Authorization", "Bearer " + firstAdminToken))
                 .andExpect(status().isOk());
@@ -262,8 +260,9 @@ class DisputeFlowIntegrationTest {
                 .andExpect(jsonPath("$.validationsDone").value(2));
 
         // The money went back.
+        // Amount and fee: the victim is back to the 200 000 they started with.
         assertThat(walletService.getById(victimWallet.getId()).getAvailableBalance())
-                .isEqualByComparingTo(victimBefore.add(AMOUNT));
+                .isEqualByComparingTo("200000");
         assertThat(walletService.getById(beneficiaryWallet.getId()).getAvailableBalance())
                 .isEqualByComparingTo("0");
 
@@ -283,8 +282,6 @@ class DisputeFlowIntegrationTest {
         walletService.debit(beneficiaryWallet.getId(), new BigDecimal("40000"));
         proposeChargeback();
 
-        BigDecimal victimBefore = walletService.getById(victimWallet.getId()).getAvailableBalance();
-
         mockMvc.perform(post("/api/v1/admin/disputes/" + reference + "/validate")
                         .header("Authorization", "Bearer " + firstAdminToken))
                 .andExpect(status().isOk());
@@ -292,8 +289,9 @@ class DisputeFlowIntegrationTest {
                         .header("Authorization", "Bearer " + secondAdminToken))
                 .andExpect(status().isOk());
 
+        // Amount and fee: the victim is back to the 200 000 they started with.
         assertThat(walletService.getById(victimWallet.getId()).getAvailableBalance())
-                .isEqualByComparingTo(victimBefore.add(AMOUNT));
+                .isEqualByComparingTo("200000");
         assertThat(disputeRepository.findByTransactionReference(reference).orElseThrow()
                 .getShortfallAmount()).isEqualByComparingTo("40000");
         assertThat(detail(firstAdminToken).path("lastValidationNote").asString())
@@ -301,6 +299,19 @@ class DisputeFlowIntegrationTest {
     }
 
     // --- guards -----------------------------------------------------------
+
+    @Test
+    void theRecipientCannotContestAPaymentTheyReceived() throws Exception {
+        mockMvc.perform(post("/api/v1/disputes")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(objectMapper.writeValueAsString(Map.of(
+                                "transactionReference", reference,
+                                "tag", "fraud",
+                                "title", "Rendez-moi l'argent")))
+                        .header("Authorization", "Bearer " + jwtFor(beneficiaryWallet.getOwnerId())))
+                .andExpect(status().isBadRequest());
+        assertThat(disputeRepository.count()).isZero();
+    }
 
     @Test
     void validatingBeforeAChargebackIsProposedIsRefused() throws Exception {

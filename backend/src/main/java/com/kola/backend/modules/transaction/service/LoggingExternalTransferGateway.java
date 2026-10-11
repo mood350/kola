@@ -3,6 +3,7 @@ package com.kola.backend.modules.transaction.service;
 import com.kola.backend.common.enums.Currency;
 import com.kola.backend.common.util.PhoneNumbers;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.context.annotation.Profile;
 import org.springframework.stereotype.Component;
 
 import java.math.BigDecimal;
@@ -13,6 +14,8 @@ import java.math.BigDecimal;
  */
 @Slf4j
 @Component
+// Faux en production : sans implémentation réelle, le profil prod refuse de démarrer plutôt que de simuler.
+@Profile("!prod")
 public class LoggingExternalTransferGateway implements ExternalTransferGateway {
 
     @Override

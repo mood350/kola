@@ -125,6 +125,17 @@ public class Transaction extends BaseEntity {
     @Column(name = "completed_at")
     private Instant completedAt;
 
+    /**
+     * The payment provider's reference for a cash-in paid through it (GeniusPay). Unique: one
+     * provider payment settles one ledger row, however many times its webhook is delivered.
+     */
+    @Column(name = "provider_reference", unique = true, length = 64)
+    private String providerReference;
+
+    /** Where the customer pays. Kept so a retried request hands back the same link, not a second payment. */
+    @Column(name = "payment_url", length = 500)
+    private String paymentUrl;
+
     /** What the sender actually parts with: {@link #amount} + {@link #fee}. */
     public BigDecimal getTotalDebited() {
         return amount.add(fee);

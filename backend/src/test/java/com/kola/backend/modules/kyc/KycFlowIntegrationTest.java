@@ -256,6 +256,22 @@ class KycFlowIntegrationTest {
     }
 
     @Test
+    void aScriptDeclaredAsAPhotoIsRefused() throws Exception {
+        String userToken = registerAndLogin();
+
+        MockMultipartFile file = new MockMultipartFile(
+                "file", "id-card.jpg", "image/jpeg", "<svg onload=alert(1)>".getBytes());
+
+        mockMvc.perform(multipart("/api/v1/kyc/documents")
+                        .file(file)
+                        .param("type", "NATIONAL_ID")
+                        .header("Authorization", "Bearer " + userToken))
+                .andExpect(status().isBadRequest());
+
+        assertThat(kycDocumentRepository.count()).isZero();
+    }
+
+    @Test
     void anExecutableIsRefusedAsADocument() throws Exception {
         String userToken = registerAndLogin();
 
@@ -387,8 +403,9 @@ class KycFlowIntegrationTest {
     }
 
     private static MockMultipartFile idCardFile() {
+        // A JPEG signature, then nothing worth looking at: the upload checks the first bytes only.
         return new MockMultipartFile("file", "id-card.jpg", "image/jpeg",
-                "not a real photograph".getBytes());
+                new byte[]{(byte) 0xFF, (byte) 0xD8, (byte) 0xFF, (byte) 0xE0, 'x'});
     }
 
     private JsonNode data(MvcResult result) throws Exception {
