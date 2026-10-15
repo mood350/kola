@@ -38,7 +38,9 @@ import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.header;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
 /**
@@ -109,6 +111,16 @@ class GeniusPayDepositTest {
         assertThat(balance(wallet)).isEqualByComparingTo("5000");
         assertThat(transactionService.findByProviderReference(ref).orElseThrow().getStatus())
                 .isEqualTo(TransactionStatus.COMPLETED);
+    }
+
+    @Test
+    void appReturnRedirectsToTheAppWithAFixedStatus() throws Exception {
+        // A redirect, not a page: a script cannot open the app without a fresh tap.
+        mockMvc.perform(get("/api/v1/payments/retour-app").param("statut", "succes"))
+                .andExpect(status().isFound())
+                .andExpect(header().string("Location", "kola://app/depot?statut=succes"));
+        mockMvc.perform(get("/api/v1/payments/retour-app").param("statut", "\"><script>"))
+                .andExpect(header().string("Location", "kola://app/depot?statut=echec"));
     }
 
     @Test

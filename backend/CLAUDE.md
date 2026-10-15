@@ -384,9 +384,12 @@ link and credits nothing; `POST /api/v1/webhooks/geniuspay` (public) and `Deposi
    `failed`/`expired`/`cancelled` fail. A row that never got a provider reference is failed after 1 h.
 
 **Return to the app**: GeniusPay only takes web return URLs, so a deposit sent with `channel=APP`
-returns to `GET /api/v1/payments/retour-app` (public HTML, needs `app.geniuspay.public-base-url`),
-which hands over to `kola://app/depot?statut=…`. `statut` is reduced to two fixed values before it
-reaches the page, and the page proves nothing — only the API verdict credits.
+returns to `GET /api/v1/payments/retour-app` (public, needs `app.geniuspay.public-base-url`),
+which answers a **302** to `kola://app/depot?statut=…`. Keep it a redirect: Chrome opens an app from
+a redirect of a tapped navigation (GeniusPay's « Terminer » button) but blocks a page script doing
+it, which left the customer on a page with a link to tap. `statut` is reduced to two fixed values,
+and the route proves nothing — only the API verdict credits. With ngrok's free plan as the public
+base URL its browser warning page breaks the return; in local dev use the PC's LAN address.
 
 GeniusPay's fees are Kola's cost: the customer is credited the full amount. **Withdrawals are not
 on GeniusPay**: its payout API is a closed beta, so `ExternalTransferGateway` is still the logging

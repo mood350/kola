@@ -313,8 +313,9 @@ statut de la transaction l'est.
 - Le plafond de solde KYC est vérifié à l'ouverture (`KYC_LIMIT_EXCEEDED`).
 
 **Mobile : envoyez `"channel": "APP"`.** GeniusPay renvoie alors le client sur
-`GET /payments/retour-app?statut=succes|echec` (page publique du backend, nécessite
-`app.geniuspay.public-base-url`), qui rouvre l'application par `kola://app/depot?statut=…`.
+`GET /payments/retour-app?statut=succes|echec` (route publique du backend, nécessite
+`app.geniuspay.public-base-url`), qui répond **302** vers `kola://app/depot?statut=…` et rouvre
+l'application sans clic.
 Sans `channel`, le retour se fait vers l'espace web.
 
 `POST /webhooks/geniuspay` est appelé par GeniusPay, pas par les clients (public, signé HMAC).

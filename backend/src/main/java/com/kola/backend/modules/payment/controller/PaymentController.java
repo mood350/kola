@@ -11,8 +11,8 @@ import jakarta.validation.Valid;
 import jakarta.validation.constraints.DecimalMin;
 import jakarta.validation.constraints.NotNull;
 import lombok.RequiredArgsConstructor;
+import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpStatus;
-import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
 import org.springframework.security.core.annotation.AuthenticationPrincipal;
 import org.springframework.web.bind.annotation.GetMapping;
@@ -61,25 +61,17 @@ public class PaymentController {
     }
 
     /**
-     * Where GeniusPay sends a customer who paid from the mobile app: a browser page cannot be a
-     * custom-scheme URL for GeniusPay, so this page hands over to {@code kola://app/depot}. Public,
-     * and proves nothing — the balance moves only on GeniusPay's confirmation. {@code statut} is
-     * reduced to one of two fixed values, so nothing from the query string reaches the page.
+     * Where GeniusPay sends a customer who paid from the mobile app: GeniusPay only accepts http(s)
+     * return URLs, so this route hands over to {@code kola://app/depot}. A 302, not a page: browsers
+     * open an app from a redirect of a tapped navigation, but block a script doing it without a tap.
+     * Public, and proves nothing — the balance moves only on GeniusPay's confirmation.
+     * {@code statut} is reduced to one of two fixed values, so nothing from the query string leaks out.
      */
-    @GetMapping(value = "/api/v1/payments/retour-app", produces = MediaType.TEXT_HTML_VALUE)
-    @Operation(summary = "Retour de paiement vers l'application mobile")
-    public String appReturn(@RequestParam(value = "statut", required = false) String statut) {
+    @GetMapping("/api/v1/payments/retour-app")
+    @Operation(summary = "Retour de paiement vers l'application mobile (redirection kola://)")
+    public ResponseEntity<Void> appReturn(@RequestParam(value = "statut", required = false) String statut) {
         String target = "kola://app/depot?statut=" + ("succes".equals(statut) ? "succes" : "echec");
-        return """
-                <!doctype html><html lang="fr"><head><meta charset="utf-8">
-                <meta name="viewport" content="width=device-width,initial-scale=1">
-                <title>Retour à Kola</title></head>
-                <body style="font-family:sans-serif;text-align:center;padding:48px 16px">
-                <p>Retour à l'application Kola…</p>
-                <p><a href="%1$s" style="display:inline-block;padding:14px 22px;background:#2E32C7;color:#fff;border-radius:12px;text-decoration:none">Ouvrir Kola</a></p>
-                <script>location.href = "%1$s";</script>
-                </body></html>
-                """.formatted(target);
+        return ResponseEntity.status(HttpStatus.FOUND).header(HttpHeaders.LOCATION, target).build();
     }
 
     /**
