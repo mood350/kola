@@ -1,0 +1,81 @@
+# Fusionne automatiquement une pull request dès que tous ses contrôles GitHub Actions sont verts.
+# - Déclenché à la fin de chaque exécution réussie des workflows de CI listés ci-dessous,
+#   quand une PR passe de brouillon à prête, ou à la main (onglet Actions) pour balayer toutes les PR ouvertes.
+# - Aucune ligne de code de la PR n'est exécutée ici (pas de checkout) : le job ne fait qu'appeler l'API GitHub.
+# - Ne fusionne pas : les brouillons, les PR sans aucun contrôle, les PR dont un contrôle est en cours ou en échec,
+#   ni les PR qui modifient .github/ (elles pourraient changer la CI elle-même ; à relire et fusionner à la main).
+# - Les règles de protection de la branche restent appliquées par GitHub : si elles refusent la fusion
+#   (branche en retard, conflit...), la PR reste ouverte et un avertissement apparaît dans le journal.
+name: Fusion automatique
+
+on:
+  workflow_run:
+    workflows:
+      - "CI/CD Backend Spring Boot"
+      - "CI/CD Frontend Next.js"
+      - "CI/CD Frontend Web (espace client)"
+      - "CI Mobile Flutter"
+    types: [completed]
+  pull_request_target:
+    types: [ready_for_review]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+  checks: read
+  actions: read
+
+concurrency:
+  group: fusion-automatique
+  cancel-in-progress: false
+
+jobs:
+  fusion:
+    if: github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Fusionner les PR vertes
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          EVENT: ${{ github.event_name }}
+          RUN_SHA: ${{ github.event.workflow_run.head_sha }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          MERGE_METHOD: merge
+        run: |
+          set -euo pipefail
+          case "$EVENT" in
+            workflow_run)
+              prs=$(gh api "repos/$REPO/pulls?state=open&per_page=100" --jq ".[] | select(.head.sha == \"$RUN_SHA\") | .number") ;;
+            pull_request_target)
+              prs="$PR_NUMBER" ;;
+            *)
+              prs=$(gh api "repos/$REPO/pulls?state=open&per_page=100" --jq '.[].number') ;;
+          esac
+          merged=0
+          for n in $prs; do
+            pr=$(gh api "repos/$REPO/pulls/$n")
+            if [ "$(jq -r .state <<<"$pr")" != "open" ]; then continue; fi
+            if [ "$(jq -r .draft <<<"$pr")" = "true" ]; then echo "PR #$n : brouillon, ignorée"; continue; fi
+            sha=$(jq -r .head.sha <<<"$pr")
+            files=$(gh api --paginate "repos/$REPO/pulls/$n/files?per_page=100" --jq '.[].filename')
+            if grep -q '^\.github/' <<<"$files"; then
+              echo "::notice::PR #$n modifie .github/ : à fusionner à la main"; continue
+            fi
+            # Contrôles GitHub Actions (app 15368) du dernier commit de la PR ; filter=latest garde la dernière exécution de chaque contrôle.
+            checks=$(gh api "repos/$REPO/commits/$sha/check-runs?app_id=15368&filter=latest&per_page=100")
+            total=$(jq '.check_runs | length' <<<"$checks")
+            pending=$(jq '[.check_runs[] | select(.status != "completed")] | length' <<<"$checks")
+            failed=$(jq '[.check_runs[] | select(.status == "completed" and ((.conclusion == "success" or .conclusion == "skipped" or .conclusion == "neutral") | not))] | length' <<<"$checks")
+            if [ "$total" -eq 0 ]; then echo "PR #$n : aucun contrôle, ignorée"; continue; fi
+            if [ "$pending" -gt 0 ]; then echo "PR #$n : $pending contrôle(s) en cours, on attend"; continue; fi
+            if [ "$failed" -gt 0 ]; then echo "PR #$n : $failed contrôle(s) en échec, pas de fusion"; continue; fi
+            if gh api -X PUT "repos/$REPO/pulls/$n/merge" -f merge_method="$MERGE_METHOD" -f sha="$sha" >/dev/null; then
+              echo "::notice::PR #$n fusionnée ($MERGE_METHOD)"; merged=1
+            else
+              echo "::warning::PR #$n verte mais fusion refusée par GitHub (état : $(jq -r .mergeable_state <<<"$pr"))"
+            fi
+          done
